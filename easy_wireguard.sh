@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================================
 # 🍪 Cookie's Easy WireGuard Manager
-#    (Simple AllowedIPs | Fast Server-Side Split Tunnel | Payment & Speed Tuned)
+#    (Simple AllowedIPs | True Server-Side Split Tunnel | Payment & Speed Tuned)
 # ==============================================================================
 set -euo pipefail
 
@@ -21,6 +21,8 @@ BYPASS_DOMAINS_FILE="${INSTALL_DIR}/bypass_domains.txt"
 SPLIT_MODE_FILE="${INSTALL_DIR}/split_mode.txt"
 DNSMASQ_WG_CONF="/etc/dnsmasq.d/99-wg-server-split.conf"
 DNSMASQ_PORT=53530
+REDSOCKS_PORT=12345
+WARP_SOCKS_PORT=40000
 
 if [[ "$EUID" -ne 0 ]]; then
     echo -e "${RED}Security Error: Please run this script as root (sudo bash $0).${NC}"
@@ -42,13 +44,19 @@ EOF
         chmod 600 "$SETTINGS_FILE"
     else
         sed -i 's/^DEFAULT_MTU=1360/DEFAULT_MTU=1420/' "$SETTINGS_FILE" 2>/dev/null || true
+        # Always clean any old fragmented multi-CIDR AllowedIPs back to simple full-tunnel
         if grep -q "0.0.0.0/2" "$SETTINGS_FILE" 2>/dev/null || [[ $(grep "^DEFAULT_ALLOWED_IPS=" "$SETTINGS_FILE" 2>/dev/null | wc -c || echo 0) -gt 60 ]]; then
             sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"|' "$SETTINGS_FILE" 2>/dev/null || true
         fi
     fi
 
-    [[ ! -f "$BYPASS_DOMAINS_FILE" ]] && touch "$BYPASS_DOMAINS_FILE"
-    [[ ! -f "$SPLIT_MODE_FILE" ]] && echo "BYPASS" > "$SPLIT_MODE_FILE"
+    if [[ ! -f "$BYPASS_DOMAINS_FILE" ]]; then
+        touch "$BYPASS_DOMAINS_FILE"
+    fi
+    if [[ ! -f "$SPLIT_MODE_FILE" ]]; then
+        echo "BYPASS" > "$SPLIT_MODE_FILE"
+    fi
+    return 0
 }
 
 init_environment
@@ -125,7 +133,81 @@ encrypt_conf_file() {
 }
 
 # ------------------------------------------------------------------------------
-# 1. Server Forwarding, Zero-Hop TTL, QUIC Fallback & Payment Engine
+# 1. Server-Side Egress Helper for Datacenter-Blocked Split Domains (e.g. LinkedIn)
+#    Uses passive localhost SOCKS5 (127.0.0.1:40000) + redsocks (127.0.0.1:12345)
+#    ONLY for wg_split_v4 TCP traffic. Never touches host routing or eth0!
+# ------------------------------------------------------------------------------
+ensure_split_egress_bridge() {
+    local dom_count
+    dom_count=$(awk '!/^(#|[[:space:]]*$)/ {c++} END {print c+0}' "$BYPASS_DOMAINS_FILE" 2>/dev/null || echo 0)
+    if [[ "$dom_count" -eq 0 ]]; then
+        return 0
+    fi
+
+    export DEBIAN_FRONTEND=noninteractive
+
+    # 1. Ensure redsocks is installed for transparent TCP -> SOCKS5 bridging
+    if ! command -v redsocks &>/dev/null && command -v apt-get &>/dev/null; then
+        apt-get update -o Acquire::Languages=none -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" redsocks >/dev/null 2>&1 || true
+    fi
+
+    # 2. Ensure warp-cli is installed and running in passive SOCKS5 proxy mode (127.0.0.1:40000)
+    if ! command -v warp-cli &>/dev/null && command -v apt-get &>/dev/null; then
+        local arch="amd64"
+        command -v dpkg &>/dev/null && arch=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
+        local codename="jammy"
+        if [[ -f /etc/os-release ]]; then
+            # shellcheck source=/dev/null
+            . /etc/os-release
+            codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-jammy}}"
+        fi
+        case "$codename" in
+            noble|jammy|focal|bionic|bookworm|bullseye|buster) ;;
+            *) codename="jammy" ;;
+        esac
+        mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+        curl -fsSL --connect-timeout 5 --max-time 10 https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg 2>/dev/null || true
+        echo "deb [arch=${arch} signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${codename} main" > /etc/apt/sources.list.d/cloudflare-client.list 2>/dev/null || true
+        apt-get update -o Acquire::Timeout="8" -o Dir::Etc::sourcelist="sources.list.d/cloudflare-client.list" -o Dir::Etc::sourceparts="-" -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" cloudflare-warp >/dev/null 2>&1 || true
+    fi
+
+    if command -v warp-cli &>/dev/null; then
+        systemctl enable --now warp-svc >/dev/null 2>&1 || true
+        sleep 0.5
+        warp-cli --accept-tos registration new >/dev/null 2>&1 || warp-cli --accept-tos register >/dev/null 2>&1 || echo "y" | warp-cli register >/dev/null 2>&1 || true
+        warp-cli --accept-tos mode proxy >/dev/null 2>&1 || warp-cli --accept-tos set-mode proxy >/dev/null 2>&1 || true
+        warp-cli --accept-tos proxy port "$WARP_SOCKS_PORT" >/dev/null 2>&1 || warp-cli --accept-tos set-proxy-port "$WARP_SOCKS_PORT" >/dev/null 2>&1 || true
+        warp-cli --accept-tos connect >/dev/null 2>&1 || warp-cli connect >/dev/null 2>&1 || true
+    fi
+
+    if command -v redsocks &>/dev/null; then
+        cat << EOF > /etc/redsocks.conf
+base {
+    log_debug = off;
+    log_info = off;
+    log = "syslog:daemon";
+    daemon = on;
+    user = redsocks;
+    group = redsocks;
+    redirector = iptables;
+}
+redsocks {
+    local_ip = 0.0.0.0;
+    local_port = ${REDSOCKS_PORT};
+    ip = 127.0.0.1;
+    port = ${WARP_SOCKS_PORT};
+    type = socks5;
+}
+EOF
+        systemctl enable redsocks >/dev/null 2>&1 || true
+        timeout 5 systemctl restart redsocks >/dev/null 2>&1 || true
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 2. Server Forwarding, Zero-Hop TTL, QUIC Fallback & Payment Engine
 # ------------------------------------------------------------------------------
 ensure_server_forwarding_active() {
     modprobe tcp_bbr >/dev/null 2>&1 || true
@@ -186,6 +268,7 @@ SYSCTL_EOF
     fi
 
     if [[ -f /etc/wireguard/wg0.conf ]]; then
+        # Strip any hardcoded --ttl-set 64 from wg0.conf (which breaks Windows TTL=128 on LinkedIn & payment sites)
         if grep -q "ttl-set 64" /etc/wireguard/wg0.conf 2>/dev/null; then
             sed -i 's/-A POSTROUTING -o [^ ]* -j TTL --ttl-set 64/-I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1/g' /etc/wireguard/wg0.conf 2>/dev/null || true
             sed -i 's/-D POSTROUTING -o [^ ]* -j TTL --ttl-set 64/-D PREROUTING -i wg0 -j TTL --ttl-inc 1/g' /etc/wireguard/wg0.conf 2>/dev/null || true
@@ -197,6 +280,7 @@ SYSCTL_EOF
             iptables -C INPUT -p udp --dport "$wg_port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport "$wg_port" -j ACCEPT 2>/dev/null || true
         fi
 
+        # Remove any live --ttl-set 64 rules in POSTROUTING
         safe_ipt_del iptables -t mangle -D POSTROUTING -o "$def_nic" -j TTL --ttl-set 64
         safe_ipt_del iptables -t mangle -D POSTROUTING -j TTL --ttl-set 64
 
@@ -204,16 +288,12 @@ SYSCTL_EOF
         iptables -t mangle -C PREROUTING -i wg0 -j TTL --ttl-inc 1 2>/dev/null || \
             iptables -t mangle -I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1 2>/dev/null || true
 
-        # Reject UDP 443 (QUIC) and Port 853 (DoT) on wg0 so browsers use TCPMSS-clamped TCP 443 and server split DNS
+        # Reject UDP 443 (QUIC) on wg0 so browsers instantly use TCP 443 with TCPMSS clamping
         iptables -C FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || \
             iptables -I FORWARD 1 -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
-        iptables -C FORWARD -i wg0 -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null || \
-            iptables -I FORWARD 2 -i wg0 -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null || true
-        iptables -C FORWARD -i wg0 -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || \
-            iptables -I FORWARD 3 -i wg0 -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
 
-        iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 4 -i wg0 -j ACCEPT 2>/dev/null || true
-        iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 5 -o wg0 -j ACCEPT 2>/dev/null || true
+        iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 2 -i wg0 -j ACCEPT 2>/dev/null || true
+        iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 3 -o wg0 -j ACCEPT 2>/dev/null || true
 
         iptables -t mangle -C FORWARD -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
             iptables -t mangle -I FORWARD 1 -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
@@ -232,6 +312,23 @@ apply_server_side_split_and_payment_engine() {
 
     ensure_server_forwarding_active
 
+    show_progress_bar 15 "Checking dnsmasq, ipset, and DNS utilities..."
+    for tool_pkg in "dnsmasq:dnsmasq" "ipset:ipset" "dig:dnsutils" "python3:python3"; do
+        local bin="${tool_pkg%%:*}"
+        local pkg="${tool_pkg##*:}"
+        if ! command -v "$bin" &>/dev/null && command -v apt-get &>/dev/null; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -o Acquire::Languages=none -qq >/dev/null 2>&1 || true
+            apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$pkg" >/dev/null 2>&1 || true
+        fi
+    done
+
+    if command -v ipset &>/dev/null; then
+        ipset create wg_payment_v4 hash:net family inet 2>/dev/null || true
+        ipset create wg_split_v4 hash:net family inet 2>/dev/null || true
+        ipset flush wg_split_v4 2>/dev/null || true
+    fi
+
     local wg0_ip="10.8.0.1"
     if [[ -f /etc/wireguard/wg0.conf ]]; then
         local cfg_ip
@@ -242,52 +339,21 @@ apply_server_side_split_and_payment_engine() {
     live_wg_ip=$(ip -4 -o addr show dev wg0 2>/dev/null | awk '{print $4}' | cut -d'/' -f1 | head -n1 || true)
     [[ -n "$live_wg_ip" ]] && wg0_ip="$live_wg_ip"
 
-    # Pre-seed /etc/dnsmasq.d/99-wg-server-split.conf on port 53530 BEFORE apt-get install dnsmasq
-    # so dpkg never hangs or collides with systemd-resolved on port 53!
-    mkdir -p /etc/dnsmasq.d
-    rm -f /etc/dnsmasq.d/00-stealth-privacy.conf /etc/dnsmasq.d/wg_split.conf /etc/dnsmasq.d/00-wg-location-stealth.conf 2>/dev/null || true
-    cat << EOF > "$DNSMASQ_WG_CONF"
-port=${DNSMASQ_PORT}
-listen-address=127.0.0.1,${wg0_ip}
-bind-dynamic
-no-resolv
-server=1.1.1.1
-server=8.8.8.8
-EOF
-
-    show_progress_bar 15 "Verifying dnsmasq, ipset, and DNS utilities..."
-    for tool_pkg in "dnsmasq:dnsmasq" "ipset:ipset" "dig:dnsutils" "python3:python3"; do
-        local bin="${tool_pkg%%:*}"
-        local pkg="${tool_pkg##*:}"
-        if ! command -v "$bin" &>/dev/null && command -v apt-get &>/dev/null; then
-            export DEBIAN_FRONTEND=noninteractive
-            timeout 15 apt-get update -o Acquire::Languages=none -qq >/dev/null 2>&1 || true
-            timeout 25 apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$pkg" >/dev/null 2>&1 || true
-        fi
-    done
-
-    if command -v ipset &>/dev/null; then
-        ipset create wg_payment_v4 hash:net family inet 2>/dev/null || true
-        ipset create wg_split_v4 hash:net family inet 2>/dev/null || true
-        ipset flush wg_split_v4 2>/dev/null || true
-    fi
-
     mkdir -p /etc/wireguard
     [[ ! -f "$BYPASS_DOMAINS_FILE" ]] && touch "$BYPASS_DOMAINS_FILE"
     cp -f "$BYPASS_DOMAINS_FILE" /etc/wireguard/split_domains.txt 2>/dev/null || true
 
-    show_progress_bar 45 "Resolving payment & split-tunnel domains in parallel..."
+    show_progress_bar 40 "Building payment & split-tunnel DNS + IPSet rules on server..."
 
     local has_dnsmasq_ipset=0
     local has_filter_aaaa=0
     if command -v dnsmasq &>/dev/null; then
-        dnsmasq -v 2>/dev/null | grep -qi "ipset" && has_dnsmasq_ipset=1 || true
-        dnsmasq --help 2>&1 | grep -q "filter-AAAA" && has_filter_aaaa=1 || true
+        dnsmasq -v 2>/dev/null | grep -qi "ipset" && has_dnsmasq_ipset=1
+        dnsmasq --help 2>&1 | grep -q "filter-AAAA" && has_filter_aaaa=1
     fi
 
     python3 - "$BYPASS_DOMAINS_FILE" "$SETTINGS_FILE" "$DNSMASQ_WG_CONF" "$DNSMASQ_PORT" "$wg0_ip" "$has_dnsmasq_ipset" "$has_filter_aaaa" << 'PY_SERVER_SPLIT_EOF'
 import sys, os, re, socket, subprocess, ipaddress
-from concurrent.futures import ThreadPoolExecutor
 
 domains_file = sys.argv[1]
 settings_file = sys.argv[2]
@@ -296,8 +362,6 @@ dnsmasq_port = sys.argv[4]
 wg0_ip = sys.argv[5]
 has_ipset = int(sys.argv[6]) == 1
 has_filter_aaaa = int(sys.argv[7]) == 1
-
-socket.setdefaulttimeout(1.5)
 
 PAYMENT_DOMAINS = [
     "paypal.com", "www.paypal.com", "c.paypal.com", "b.stats.paypal.com", "t.paypal.com",
@@ -339,21 +403,67 @@ for d in user_domains:
     expanded_user.add(d)
     if not d.startswith('www.') and d.count('.') == 1:
         expanded_user.add('www.' + d)
-    if 'linkedin.com' in d or 'licdn.com' in d:
+    if 'linkedin.com' in d or 'licdn.com' in d or d == 'linkedin':
         has_linkedin = True
         expanded_user.update([
             'linkedin.com', 'www.linkedin.com', 'licdn.com', 'media.licdn.com',
             'static.licdn.com', 'dms.licdn.com', 'voyager.linkedin.com', 'lnkd.in',
             'platform.linkedin.com', 'snap.licdn.com', 'px.ads.linkedin.com'
         ])
-    elif 'netflix.com' in d:
-        expanded_user.update(['nflxext.com', 'nflxso.net', 'nflxvideo.net', 'nflximg.net', 'fast.com'])
-    elif 'disneyplus.com' in d:
-        expanded_user.update(['disney-plus.net', 'dssott.com', 'bamgrid.com'])
-    elif 'hulu.com' in d:
-        expanded_user.update(['hulustream.com', 'huluim.com'])
-    elif 'openai.com' in d or 'chatgpt.com' in d:
-        expanded_user.update(['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com'])
+    elif 'netflix.com' in d or d == 'netflix':
+        expanded_user.update([
+            'netflix.com', 'www.netflix.com', 'netflix.net', 'nflximg.net', 'nflxext.com',
+            'nflxso.net', 'nflxvideo.net', 'api-global.netflix.com', 'customerevents.netflix.com',
+            'ichnaea.netflix.com', 'dvd.netflix.com', 'fast.com'
+        ])
+    elif 'disneyplus.com' in d or d == 'disneyplus' or d == 'disney':
+        expanded_user.update([
+            'disneyplus.com', 'www.disneyplus.com', 'bamgrid.com', 'dssott.com', 'disney-plus.net',
+            'disneystreaming.com', 'global.edge.bamgrid.com', 'api.disneyplus.com', 'auth.disneyplus.com',
+            'disney.com', 'go.com', 'my.disney.com', 'disneyid.disney.com'
+        ])
+    elif 'hulu.com' in d or d == 'hulu':
+        expanded_user.update([
+            'hulu.com', 'www.hulu.com', 'huluim.com', 'hulustream.com', 'huluad.com'
+        ])
+    elif 'primevideo.com' in d or d == 'primevideo' or d == 'prime':
+        expanded_user.update([
+            'primevideo.com', 'www.primevideo.com', 'amazonvideo.com', 'aiv-cdn.net',
+            'aiv-delivery.net', 'media-amazon.com', 'prime.com'
+        ])
+    elif 'max.com' in d or 'hbomax.com' in d or d == 'max' or d == 'hbo':
+        expanded_user.update([
+            'max.com', 'www.max.com', 'hbomax.com', 'www.hbomax.com', 'hbomaxcdn.com', 'hbo.com'
+        ])
+    elif 'youtube.com' in d or 'youtu.be' in d or d == 'youtube':
+        expanded_user.update([
+            'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'ytimg.com',
+            'googlevideo.com', 'youtube-nocookie.com', 'yt.be', 'youtube-ui.l.google.com'
+        ])
+    elif 'twitch.tv' in d or d == 'twitch':
+        expanded_user.update([
+            'twitch.tv', 'www.twitch.tv', 'ttvnw.net', 'jtvnw.net', 'twitchcdn.net'
+        ])
+    elif 'discord.com' in d or 'discordapp.com' in d or 'discord.gg' in d or d == 'discord':
+        expanded_user.update([
+            'discord.com', 'www.discord.com', 'discordapp.com', 'discord.gg', 'discordapp.net',
+            'discord.media', 'discordstatus.com', 'gateway.discord.gg', 'cdn.discordapp.com',
+            'media.discordapp.net', 'status.discord.com'
+        ])
+    elif 'instagram.com' in d or d == 'instagram':
+        expanded_user.update([
+            'instagram.com', 'www.instagram.com', 'cdninstagram.com', 'ig.me'
+        ])
+    elif 'spotify.com' in d or d == 'spotify':
+        expanded_user.update([
+            'spotify.com', 'www.spotify.com', 'scdn.co', 'spoti.fi'
+        ])
+    elif 'tiktok.com' in d or d == 'tiktok':
+        expanded_user.update([
+            'tiktok.com', 'www.tiktok.com', 'byteoversea.com', 'ibytedtos.com', 'musical.ly'
+        ])
+    elif 'openai.com' in d or 'chatgpt.com' in d or d == 'chatgpt' or d == 'openai':
+        expanded_user.update(['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'auth0.com'])
 
 upstream_dns = ["1.1.1.1", "8.8.8.8"]
 if os.path.isfile(settings_file):
@@ -385,12 +495,12 @@ conf_lines = [
     "bogus-priv",
     "cache-size=10000",
     "dns-forward-max=1000",
+    # Disable browser DoH bypass so Chrome/Edge/Firefox always use wg0 DNS
     "server=/use-application-dns.net/",
     "server=/_dns.resolver.arpa/",
-    "server=/mask.icloud.com/",
-    "server=/mask-h2.icloud.com/",
 ]
 
+# Always filter AAAA on wg0 because wg0 is IPv4-only (prevents IPv6 hangs on LinkedIn & checkouts)
 if has_filter_aaaa:
     conf_lines.append("filter-AAAA")
 
@@ -412,6 +522,7 @@ for sdom in sorted(expanded_user):
 with open(dnsmasq_conf, 'w', encoding='utf-8') as f:
     f.write('\n'.join(conf_lines) + '\n')
 
+# Pre-populate PayPal & Payment CIDRs
 PAYMENT_CIDRS = [
     "64.4.240.0/21", "66.211.168.0/21", "173.0.80.0/20", "173.224.160.0/19",
     "185.177.52.0/22", "192.148.20.0/23", "198.54.120.0/22", "216.113.160.0/19"
@@ -419,6 +530,7 @@ PAYMENT_CIDRS = [
 for cidr in PAYMENT_CIDRS:
     subprocess.run(['ipset', 'add', 'wg_payment_v4', cidr, '-exist'], stderr=subprocess.DEVNULL)
 
+# If linkedin.com is in split domains, pre-populate all official LinkedIn AS12447 & Azure FrontDoor CIDRs
 if has_linkedin:
     LINKEDIN_CIDRS = [
         "108.174.0.0/16", "144.2.0.0/19", "185.63.144.0/22", "199.101.160.0/22",
@@ -428,36 +540,36 @@ if has_linkedin:
     for lcidr in LINKEDIN_CIDRS:
         subprocess.run(['ipset', 'add', 'wg_split_v4', lcidr, '-exist'], stderr=subprocess.DEVNULL)
 
-def resolve_domain_fast(dom):
-    ips = set()
-    try:
-        out = subprocess.check_output(
-            ['dig', '+time=1', '+tries=1', '+short', '@1.1.1.1', dom, 'A'],
-            stderr=subprocess.DEVNULL, text=True, timeout=1.5
-        )
-        for tok in out.splitlines():
-            try:
-                ip_obj = ipaddress.IPv4Address(tok.strip())
+def resolve_into_ipset(domain_list, set_name):
+    resolved_count = 0
+    for dom in domain_list:
+        ips = set()
+        try:
+            for res in socket.getaddrinfo(dom, None, socket.AF_INET):
+                ip_obj = ipaddress.IPv4Address(res[4][0])
                 if ip_obj.is_global and not ip_obj.is_private:
                     ips.add(str(ip_obj))
-            except ValueError:
+        except Exception:
+            pass
+        for resolver in ['1.1.1.1', '8.8.8.8']:
+            try:
+                out = subprocess.check_output(
+                    ['dig', '+time=1', '+tries=1', '+short', f'@{resolver}', dom, 'A'],
+                    stderr=subprocess.DEVNULL, text=True, timeout=2
+                )
+                for tok in out.splitlines():
+                    try:
+                        ip_obj = ipaddress.IPv4Address(tok.strip())
+                        if ip_obj.is_global and not ip_obj.is_private:
+                            ips.add(str(ip_obj))
+                    except ValueError:
+                        pass
+            except Exception:
                 pass
-    except Exception:
-        pass
-    return ips
-
-def resolve_into_ipset_parallel(domain_list, set_name):
-    if not domain_list:
-        return 0
-    all_subnets = set()
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        for ip_set in ex.map(resolve_domain_fast, domain_list):
-            for ip_s in ip_set:
-                net24 = str(ipaddress.IPv4Network(f"{ip_s}/24", strict=False))
-                all_subnets.add(net24)
-    for net24 in sorted(all_subnets):
-        subprocess.run(['ipset', 'add', set_name, net24, '-exist'], stderr=subprocess.DEVNULL)
-    return len(all_subnets)
+        for ip_s in ips:
+            subprocess.run(['ipset', 'add', set_name, f"{ip_s}/24", '-exist'], stderr=subprocess.DEVNULL)
+            resolved_count += 1
+    return resolved_count
 
 core_pay_list = [
     "paypal.com", "www.paypal.com", "c.paypal.com", "b.stats.paypal.com", "api-m.paypal.com",
@@ -465,15 +577,20 @@ core_pay_list = [
     "centinelapi.cardinalcommerce.com", "stripe.com", "api.stripe.com", "js.stripe.com",
     "m.stripe.network", "braintreegateway.com", "h.online-metrix.net", "amazon.com", "www.amazon.com"
 ]
-pay_ips_added = resolve_into_ipset_parallel(core_pay_list, 'wg_payment_v4')
-split_ips_added = resolve_into_ipset_parallel(sorted(expanded_user), 'wg_split_v4')
+pay_ips_added = resolve_into_ipset(core_pay_list, 'wg_payment_v4')
+split_ips_added = resolve_into_ipset(sorted(expanded_user), 'wg_split_v4')
 
 with open('/tmp/.wg_split_summary', 'w', encoding='utf-8') as sf:
     sf.write(f"  \033[0;32m├─ Payment Shield:\033[0m    {len(PAYMENT_DOMAINS)} payment/3DS/fraud domains whitelisted ({pay_ips_added} live subnets)\n")
     sf.write(f"  \033[0;32m├─ Split Domains:\033[0m     {len(user_domains)} custom domain(s) active on server ({split_ips_added} live subnets in wg_split_v4)\n")
 PY_SERVER_SPLIT_EOF
 
-    show_progress_bar 75 "Starting server-side DNS resolver & policy routing table 200..."
+    show_progress_bar 70 "Starting server-side DNS resolver & split-tunnel egress bridge..."
+
+    # Ensure split egress bridge (redsocks -> 127.0.0.1:40000) is ready if custom split domains are configured
+    ensure_split_egress_bridge
+
+    rm -f /etc/dnsmasq.d/00-stealth-privacy.conf /etc/dnsmasq.d/wg_split.conf /etc/dnsmasq.d/00-wg-location-stealth.conf 2>/dev/null || true
 
     local dnsmasq_ok=0
     if command -v dnsmasq &>/dev/null; then
@@ -483,16 +600,19 @@ PY_SERVER_SPLIT_EOF
         if ! dnsmasq --test -C "$DNSMASQ_WG_CONF" >/dev/null 2>&1; then
             sed -i '/^filter-AAAA/d' "$DNSMASQ_WG_CONF" 2>/dev/null || true
         fi
-        timeout 5 systemctl enable dnsmasq >/dev/null 2>&1 || true
+        systemctl enable dnsmasq >/dev/null 2>&1 || true
         timeout 5 systemctl restart dnsmasq >/dev/null 2>&1 || true
 
-        if command -v dig &>/dev/null && timeout 2 dig +time=1 +tries=1 @127.0.0.1 -p "$DNSMASQ_PORT" cloudflare.com A >/dev/null 2>&1; then
+        if command -v dig &>/dev/null && dig +time=1 +tries=1 @127.0.0.1 -p "$DNSMASQ_PORT" cloudflare.com A >/dev/null 2>&1; then
             dnsmasq_ok=1
         fi
     fi
 
+    # Clean previous PREROUTING NAT redirect rules
     safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p udp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
     safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
+    safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p tcp -m set --match-set wg_payment_v4 dst -j RETURN
+    safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT"
 
     if [[ "$dnsmasq_ok" -eq 1 ]]; then
         iptables -C INPUT -i wg0 -p udp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || \
@@ -504,32 +624,32 @@ PY_SERVER_SPLIT_EOF
         iptables -t nat -I PREROUTING 2 -i wg0 -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT" 2>/dev/null || true
     fi
 
-    # Configure Server-Side Policy Routing Table 200 (Direct Native Egress)
-    local def_nic def_gw
-    def_nic=$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | head -n1 || echo "eth0")
-    def_gw=$(ip -4 route show default 2>/dev/null | awk '/default/ {print $3}' | head -n1 || true)
-
-    if [[ -n "$def_nic" && -n "$def_gw" ]]; then
-        ip route replace default via "$def_gw" dev "$def_nic" table 200 2>/dev/null || true
-        while ip rule del fwmark 0x200 table 200 2>/dev/null; do :; done
-        ip rule add fwmark 0x200 table 200 priority 100 2>/dev/null || true
+    local bridge_active=0
+    if isPortInUse "$WARP_SOCKS_PORT" "tcp" && isPortInUse "$REDSOCKS_PORT" "tcp"; then
+        bridge_active=1
     fi
 
     if command -v ipset &>/dev/null; then
+        # Priority FORWARD allow rules (above any geo/anti-VPN filter)
         safe_ipt_del iptables -D FORWARD -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT
         safe_ipt_del iptables -D FORWARD -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT
         safe_ipt_del iptables -D FORWARD -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT
         safe_ipt_del iptables -D FORWARD -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT
 
-        iptables -I FORWARD 4 -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 5 -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 6 -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 7 -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD 2 -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD 3 -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD 4 -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD 5 -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT 2>/dev/null || true
 
-        safe_ipt_del iptables -t mangle -D PREROUTING -i wg0 -m set --match-set wg_payment_v4 dst -j MARK --set-mark 0x200
-        safe_ipt_del iptables -t mangle -D PREROUTING -i wg0 -m set --match-set wg_split_v4 dst -j MARK --set-mark 0x200
-        iptables -t mangle -I PREROUTING 2 -i wg0 -m set --match-set wg_payment_v4 dst -j MARK --set-mark 0x200 2>/dev/null || true
-        iptables -t mangle -I PREROUTING 3 -i wg0 -m set --match-set wg_split_v4 dst -j MARK --set-mark 0x200 2>/dev/null || true
+        # If the split egress bridge (redsocks -> 127.0.0.1:40000) is active:
+        # 1. Payment domains (wg_payment_v4) RETURN immediately so they ALWAYS use native static VPS IP (eth0)
+        # 2. Split domains (wg_split_v4, e.g. linkedin.com) redirect to redsocks so they bypass datacenter ASN blocks!
+        if [[ "$bridge_active" -eq 1 ]]; then
+            iptables -C INPUT -i wg0 -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT 2>/dev/null || \
+                iptables -I INPUT 1 -i wg0 -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT 2>/dev/null || true
+            iptables -t nat -A PREROUTING -i wg0 -p tcp -m set --match-set wg_payment_v4 dst -j RETURN 2>/dev/null || true
+            iptables -t nat -A PREROUTING -i wg0 -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT" 2>/dev/null || true
+        fi
     fi
 
     show_progress_bar 100 "Server-side split tunneling & payment engine active!"
@@ -537,11 +657,15 @@ PY_SERVER_SPLIT_EOF
         cat /tmp/.wg_split_summary
         rm -f /tmp/.wg_split_summary
     fi
-    echo -e "  ${GREEN}└─ Server DNS & TTL:${NC}    Zero-Hop OS TTL + QUIC/DoT Shield + Payment DNS active on port ${DNSMASQ_PORT}"
+    if [[ "$bridge_active" -eq 1 ]]; then
+        echo -e "  ${GREEN}└─ Server Split Egress:${NC} Active (Split domains bypass VPS datacenter ASN; Client AllowedIPs stays simple!)"
+    else
+        echo -e "  ${GREEN}└─ Server DNS & TTL:${NC}    Zero-Hop OS TTL + QUIC Fallback + Payment DNS active on port ${DNSMASQ_PORT}"
+    fi
 }
 
 # ------------------------------------------------------------------------------
-# 2. Sensitive Port Protection & Port-In-Use Verification
+# 3. Sensitive Port Protection & Port-In-Use Verification
 # ------------------------------------------------------------------------------
 isSensitivePort() {
     local port="$1"
@@ -574,7 +698,7 @@ isPortInUse() {
 }
 
 # ------------------------------------------------------------------------------
-# 3. Pre-Install Cleanup, Hijack Purge & Deep Uninstaller (Guarded Single Run)
+# 4. Pre-Install Cleanup, Hijack Purge & Deep Uninstaller (Guarded Single Run)
 # ------------------------------------------------------------------------------
 cleanupOldWireguard() {
     local mode="${1:-preinstall}"
@@ -660,8 +784,8 @@ cleanupOldWireguard() {
     show_progress_bar 35 "Stopping WireGuard services and resetting settings.conf..."
     timeout 10 systemctl stop "wg-quick@*" >/dev/null 2>&1 || true
     timeout 10 systemctl disable "wg-quick@*" >/dev/null 2>&1 || true
-    timeout 5 systemctl stop cbwireguard-web redsocks >/dev/null 2>&1 || true
-    timeout 5 systemctl disable cbwireguard-web redsocks >/dev/null 2>&1 || true
+    timeout 5 systemctl stop cbwireguard-web >/dev/null 2>&1 || true
+    timeout 5 systemctl disable cbwireguard-web >/dev/null 2>&1 || true
 
     while ip rule del fwmark 0x51820 table 51820 2>/dev/null; do :; done
     ip route flush table 51820 2>/dev/null || true
@@ -674,6 +798,7 @@ cleanupOldWireguard() {
         timeout 5 systemctl restart systemd-resolved >/dev/null 2>&1 || true
     fi
 
+    # Reset DEFAULT_ALLOWED_IPS in settings.conf so no 65-CIDR list is ever inherited
     if [[ -f "$SETTINGS_FILE" ]]; then
         sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"|' "$SETTINGS_FILE" 2>/dev/null || true
         sed -i 's|^DEFAULT_MTU=.*|DEFAULT_MTU=1420|' "$SETTINGS_FILE" 2>/dev/null || true
@@ -697,18 +822,19 @@ cleanupOldWireguard() {
         ip link delete dev "$iface" >/dev/null 2>&1 || true
 
         safe_ipt_del iptables -D FORWARD -i "$iface" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
-        safe_ipt_del iptables -D FORWARD -i "$iface" -p tcp --dport 853 -j REJECT --reject-with tcp-reset
-        safe_ipt_del iptables -D FORWARD -i "$iface" -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable
         safe_ipt_del iptables -D FORWARD -i "$iface" -j ACCEPT
         safe_ipt_del iptables -D FORWARD -o "$iface" -j ACCEPT
         safe_ipt_del iptables -D FORWARD -o "$iface" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
         safe_ipt_del iptables -D INPUT -i "$iface" -j ACCEPT
         safe_ipt_del iptables -D INPUT -i "$iface" -p udp --dport "$DNSMASQ_PORT" -j ACCEPT
         safe_ipt_del iptables -D INPUT -i "$iface" -p tcp --dport "$DNSMASQ_PORT" -j ACCEPT
+        safe_ipt_del iptables -D INPUT -i "$iface" -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p udp --dport 53 -j REDIRECT --to-ports 53
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp --dport 53 -j REDIRECT --to-ports 53
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
+        safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp -m set --match-set wg_payment_v4 dst -j RETURN
+        safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT"
         safe_ipt_del ip6tables -D FORWARD -i "$iface" -j ACCEPT
         safe_ipt_del ip6tables -D FORWARD -o "$iface" -j ACCEPT
         safe_ipt_del ip6tables -D FORWARD -i "$iface" -j REJECT
@@ -876,7 +1002,7 @@ deep_remove_wireguard() {
 }
 
 # ------------------------------------------------------------------------------
-# 4. Post-Install Config Display (Enforces Simple AllowedIPs on All Configs)
+# 5. Post-Install Config Display (Enforces Simple AllowedIPs on All Configs)
 # ------------------------------------------------------------------------------
 display_post_install_configs() {
     local target_simple_ips="0.0.0.0/0"
@@ -900,6 +1026,7 @@ display_post_install_configs() {
             base=$(basename "$cfg")
             [[ "$base" == "wg0.conf" || "$base" == "wg1.conf" || "$base" == "settings.conf" || "$base" == "resolv.conf" || "$base" == "sysctl.conf" ]] && continue
             if grep -q "\[Interface\]" "$cfg" 2>/dev/null && grep -q "Endpoint" "$cfg" 2>/dev/null; then
+                # Sanitize AllowedIPs if it contains a fragmented CIDR list
                 sed -i "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g" "$cfg" 2>/dev/null || true
                 found_plain+=("$cfg")
             fi
@@ -933,8 +1060,10 @@ display_post_install_configs() {
     done
 
     if [[ ${#unique_plain[@]} -eq 0 && ${#unique_enc[@]} -eq 0 ]]; then
-        echo -e "\n${CYAN}[*] Generating initial client configuration...${NC}"
-        fetch_and_run "add_client.sh"
+        if ! grep -q "^\[Peer\]" /etc/wireguard/wg0.conf 2>/dev/null; then
+            echo -e "\n${CYAN}[*] Generating initial client configuration...${NC}"
+            fetch_and_run "add_client.sh"
+        fi
         return 0
     fi
 
@@ -971,6 +1100,7 @@ display_post_install_configs() {
             if [[ -n "$dec_pass" ]]; then
                 local dec_text=""
                 if dec_text=$(decrypt_conf_file "$enc_file" "$dec_pass"); then
+                    # Ensure encrypted config also has simple AllowedIPs (never a 65-CIDR list)
                     if echo "$dec_text" | grep -q "0.0.0.0/2"; then
                         dec_text=$(echo "$dec_text" | sed "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g")
                         encrypt_conf_file "$dec_text" "$enc_file" "$dec_pass"
@@ -995,7 +1125,7 @@ display_post_install_configs() {
 }
 
 # ------------------------------------------------------------------------------
-# 5. Companion Scripts Sync, Double Password Confirmation & Travel/Home Mode
+# 6. Companion Scripts Sync, Double Password Confirmation & Travel/Home Mode
 # ------------------------------------------------------------------------------
 prefetch_companion_scripts() {
     local scripts=("setup_server.sh" "add_client.sh" "user_manager.sh" "backup_manager.sh" "domain_bypass.sh" "remove_server.sh")
@@ -1037,6 +1167,9 @@ script_name = sys.argv[2]
 with open(sub_path, 'r', encoding='utf-8', errors='replace') as f:
     code = f.read()
 
+# 1. Enforce password double confirmation AND immediately prompt for Travel Mode vs Home Mode
+#    Placing Travel Mode / Home Mode right inside the password confirmation block guarantees
+#    it runs right before the client config is generated and sets simple AllowedIPs!
 target_pattern = r'(read\s+-(?:s\s+)?rp\s+["\'][^"\']*password[^"\']*["\']\s+([a-zA-Z_][a-zA-Z0-9_]*))'
 match = re.search(target_pattern, code, re.IGNORECASE)
 
@@ -1105,7 +1238,7 @@ PY_CLIENT_PATCH_EOF
 }
 
 # ------------------------------------------------------------------------------
-# 6. Safe Setup Server Patcher (Single Split Prompt + No Duplicate Cleanup)
+# 7. Safe Setup Server Patcher (Port, DNS, Server-Side Split Setup Prompt)
 # ------------------------------------------------------------------------------
 run_setup_server() {
     rm -f /tmp/.wg_cleanup_done
@@ -1271,17 +1404,62 @@ select_safe_dns_resolver() {
 select_setup_split_domains() {
     echo -e "\033[0;36m\033[1mServer-Side Split Tunneling (Keeps Client AllowedIPs Simple!):\033[0m"
     echo -e "   • Payment & Shopping sites (PayPal, Stripe, 3D-Secure, Amazon, Banks) are auto-protected."
-    echo -e "   • Enter any extra domains to split-tunnel on the server (e.g. linkedin.com, netflix.com)"
-    read -rp "Domains to split-tunnel [comma/space separated, or press Enter for none]: " SETUP_SPLIT_DOMS
+    echo -e "   • Choose preset services or enter extra domains (e.g. A, B, C or custom domain):"
+    echo -e "     [A] YouTube     [B] Twitch      [C] Discord       [D] Netflix"
+    echo -e "     [E] Hulu        [F] Disney+     [G] Prime Video   [H] Max / HBO"
+    echo -e "     [I] LinkedIn    [J] Instagram   [K] Spotify       [L] TikTok"
+    echo -e "   (You can type multiple letters like 'abc' or comma-separated, plus any custom domain)"
+    read -rp "Selection / domains [e.g. 'abc' or 'netflix.com', or press Enter to skip]: " SETUP_SPLIT_DOMS
     if [[ -n "${SETUP_SPLIT_DOMS:-}" ]]; then
         mkdir -p /root/easy_wireguard
         touch /root/easy_wireguard/bypass_domains.txt
-        for raw_d in ${SETUP_SPLIT_DOMS//,/ }; do
+
+        local raw_input="$SETUP_SPLIT_DOMS"
+        local letter_chars=""
+        local custom_tokens=()
+
+        # Parse tokens
+        for tok in ${raw_input//,/ }; do
+            local tok_clean
+            tok_clean=$(echo "$tok" | tr -d ' \t\r\n')
+            if [[ "$tok_clean" =~ ^[a-lA-L]+$ ]]; then
+                letter_chars+="$tok_clean"
+            elif [[ "$tok_clean" == *.* ]]; then
+                custom_tokens+=("$tok_clean")
+            fi
+        done
+
+        local queued_domains=()
+        letter_chars=$(echo "$letter_chars" | tr '[:upper:]' '[:lower:]')
+        local i=0
+        for (( i=0; i<${#letter_chars}; i++ )); do
+            local ch="${letter_chars:$i:1}"
+            case "$ch" in
+                a) queued_domains+=("youtube.com") ;;
+                b) queued_domains+=("twitch.tv") ;;
+                c) queued_domains+=("discord.com") ;;
+                d) queued_domains+=("netflix.com") ;;
+                e) queued_domains+=("hulu.com") ;;
+                f) queued_domains+=("disneyplus.com") ;;
+                g) queued_domains+=("primevideo.com") ;;
+                h) queued_domains+=("max.com") ;;
+                i) queued_domains+=("linkedin.com") ;;
+                j) queued_domains+=("instagram.com") ;;
+                k) queued_domains+=("spotify.com") ;;
+                l) queued_domains+=("tiktok.com") ;;
+            esac
+        done
+
+        for cdom in "${custom_tokens[@]}"; do
             local clean_d
-            clean_d=$(echo "$raw_d" | sed -e 's|^https*://||' -e 's|/.*$||' | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
-            if [[ -n "$clean_d" && "$clean_d" == *.* ]]; then
-                grep -q -i "^${clean_d}$" /root/easy_wireguard/bypass_domains.txt 2>/dev/null || echo "$clean_d" >> /root/easy_wireguard/bypass_domains.txt
-                echo -e "\033[0;32m[✔] Queued '${clean_d}' for Server-Side Split Tunneling (Client AllowedIPs remains simple).\033[0m"
+            clean_d=$(echo "$cdom" | sed -e 's|^https*://||' -e 's|/.*$||' | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+            [[ -n "$clean_d" ]] && queued_domains+=("$clean_d")
+        done
+
+        for qd in "${queued_domains[@]}"; do
+            if ! grep -q -i "^${qd}$" /root/easy_wireguard/bypass_domains.txt 2>/dev/null; then
+                echo "$qd" >> /root/easy_wireguard/bypass_domains.txt
+                echo -e "\033[0;32m[✔] Queued '${qd}' for Server-Side Split Tunneling (Client AllowedIPs remains simple).\033[0m"
             fi
         done
         echo ""
@@ -1320,7 +1498,7 @@ content = re.sub(
     content
 )
 
-# 1. Neutralize secondary cleanup block inside setup_server.sh so it only runs once
+# Neutralize secondary cleanup block inside setup_server.sh so it only runs once
 content = re.sub(
     r'(?m)^([ \t]*(?:function\s+)?cleanupOldWireguard[ \t]*\(\)[ \t]*\{)',
     r'\1 return 0;',
@@ -1335,10 +1513,7 @@ content = re.sub(
 lines = content.splitlines()
 cleaned_setup_lines = []
 skip_inline_cleanup = False
-skip_next_split_read = False
-
 for line in lines:
-    # Skip inline duplicate cleanup block
     if 'Cleaning up any existing WireGuard instances' in line:
         skip_inline_cleanup = True
         cleaned_setup_lines.append(': # inline cleanup skipped (already completed by manager)')
@@ -1350,30 +1525,7 @@ for line in lines:
         else:
             cleaned_setup_lines.append('# ' + line)
         continue
-
-    # 2. Neutralize the second split-tunnel prompt ("Do you want to add a domain exemption for split tunneling?")
-    if re.search(r'domain exemption for split tunneling', line, re.IGNORECASE):
-        if re.search(r'^\s*read\b', line):
-            var_token = line.split('#')[0].strip().split()[-1]
-            cleaned_setup_lines.append(f'{var_token}="" # duplicate split prompt skipped')
-        else:
-            cleaned_setup_lines.append('# ' + line + ' # duplicate split prompt skipped')
-            skip_next_split_read = True
-        continue
-
-    if skip_next_split_read and re.search(r'^\s*read\b', line):
-        var_token = line.split('#')[0].strip().split()[-1]
-        cleaned_setup_lines.append(f'{var_token}="" # duplicate split read skipped')
-        skip_next_split_read = False
-        continue
-
-    # Also prevent setup_server.sh from calling domain_bypass.sh directly (which fragments AllowedIPs)
-    if 'domain_bypass.sh' in line and not line.lstrip().startswith('#'):
-        cleaned_setup_lines.append(': # ' + line + ' # handled by server-side split engine')
-        continue
-
     cleaned_setup_lines.append(line)
-
 content = '\n'.join(cleaned_setup_lines) + '\n'
 
 content = re.sub(
@@ -1450,11 +1602,12 @@ PY_EOF
 
     # Activate Server-Side Split Tunneling & Payment Optimization Engine automatically
     apply_server_side_split_and_payment_engine
+    echo -e "\n${CYAN}[*] Server setup complete.${NC}"
     display_post_install_configs
 }
 
 # ------------------------------------------------------------------------------
-# 7. Server-Side Domain Split Tunneling Menu
+# 8. Server-Side Domain Split Tunneling Menu
 # ------------------------------------------------------------------------------
 domain_split_tunnel_menu() {
     while true; do
@@ -1472,7 +1625,7 @@ domain_split_tunnel_menu() {
         echo -e "${PURPLE}├──────────────────────────────────────────────────────────────┤${NC}"
         echo -e "${PURPLE}│${NC} [1] Add Domain(s) (e.g. linkedin.com, netflix.com)           ${PURPLE}│${NC}"
         echo -e "${PURPLE}│${NC} [2] Remove a Domain                                          ${PURPLE}│${NC}"
-        echo -e "${PURPLE}│${NC} [3] Add Preset Category (LinkedIn/Social, Shopping, AI)      ${PURPLE}│${NC}"
+        echo -e "${PURPLE}│${NC} [3] Select Streaming & Streamer Tools (Multi-Select: A,B,C)  ${PURPLE}│${NC}"
         echo -e "${PURPLE}│${NC} [4] View Active Split Domains & Live Server IPSet Status     ${PURPLE}│${NC}"
         echo -e "${PURPLE}│${NC} [5] Force Refresh Server-Side Split & Payment Rules Now      ${PURPLE}│${NC}"
         echo -e "${PURPLE}│${NC} [6] Clear Custom Split Domains (Keep Payment Shield Active)  ${PURPLE}│${NC}"
@@ -1524,26 +1677,69 @@ domain_split_tunnel_menu() {
                 fi
                 ;;
             3)
-                echo -e "\n${CYAN}Select Server-Side Preset Category:${NC}"
-                echo "  1) LinkedIn & Professional Networks (linkedin.com, licdn.com, lnkd.in + AS12447 CIDRs)"
-                echo "  2) Online Shopping, Payments & 3D-Secure (PayPal, Stripe, Amazon, Shopify, Klarna, Banks)"
-                echo "  3) Streaming Services (Netflix, Hulu, Disney+, Prime Video, Max, Spotify)"
-                echo "  4) AI Services (ChatGPT, OpenAI, Claude, Gemini, Perplexity)"
-                echo -en "${GREEN}Select preset [1-4]: ${NC}"
+                echo -e "\n${CYAN}Select Services to Split-Tunnel (Multi-Select Allowed, e.g. 'abc' or 'a, b, c'):${NC}"
+                echo -e "  ${BOLD}Popular Streamer & Social Tools:${NC}"
+                echo "    [A] YouTube       (youtube.com, youtu.be, googlevideo.com)"
+                echo "    [B] Twitch        (twitch.tv, ttvnw.net, jtvnw.net)"
+                echo "    [C] Discord       (discord.com, discordapp.com, discord.gg)"
+                echo "    [D] Instagram     (instagram.com, cdninstagram.com, ig.me)"
+                echo "    [E] LinkedIn      (linkedin.com, licdn.com, lnkd.in + AS12447 CIDRs)"
+                echo "    [F] TikTok        (tiktok.com, byteoversea.com, musical.ly)"
+                echo -e "  ${BOLD}Popular Streaming Services:${NC}"
+                echo "    [G] Netflix       (netflix.com, nflxvideo.net, fast.com)"
+                echo "    [H] Hulu          (hulu.com, hulustream.com, huluim.com)"
+                echo "    [I] Disney+       (disneyplus.com, bamgrid.com, dssott.com)"
+                echo "    [J] Prime Video   (primevideo.com, amazonvideo.com, aiv-cdn.net)"
+                echo "    [K] Max / HBO     (max.com, hbomax.com, hbomaxcdn.com)"
+                echo "    [L] Spotify       (spotify.com, scdn.co, spoti.fi)"
+                echo -e "  ${BOLD}Other Popular Presets:${NC}"
+                echo "    [M] Online Shopping & Banking (PayPal, Stripe, Amazon, Shopify, Banks)"
+                echo "    [N] AI Services               (ChatGPT, OpenAI, Claude, Gemini, Perplexity)"
+                echo "    [ALL] Select all streaming & streamer tools above"
+                echo -en "${GREEN}Enter selection [e.g. 'abc' or 'A C G']: ${NC}"
                 read -r PRESET_CHOICE
+
+                local preset_input
+                preset_input=$(echo "$PRESET_CHOICE" | tr -d ' ,;/\t\r\n' | tr '[:lower:]' '[:upper:]')
                 local preset_list=()
-                case "$PRESET_CHOICE" in
-                    1) preset_list=("linkedin.com" "licdn.com" "lnkd.in") ;;
-                    2) preset_list=("paypal.com" "paypalobjects.com" "cardinalcommerce.com" "braintreegateway.com" "stripe.com" "online-metrix.net" "amazon.com" "shopify.com" "klarna.com" "affirm.com" "ebay.com" "chase.com" "bankofamerica.com" "wellsfargo.com") ;;
-                    3) preset_list=("netflix.com" "hulu.com" "disneyplus.com" "primevideo.com" "max.com" "spotify.com") ;;
-                    4) preset_list=("openai.com" "chatgpt.com" "claude.ai" "anthropic.com" "gemini.google.com" "perplexity.ai") ;;
-                    *) echo -e "${RED}Invalid preset.${NC}" ;;
-                esac
+
+                if [[ "$preset_input" == *"ALL"* ]]; then
+                    preset_input="ABCDEFGHIJKL"
+                fi
+
+                local i=0
+                for (( i=0; i<${#preset_input}; i++ )); do
+                    local opt_char="${preset_input:$i:1}"
+                    case "$opt_char" in
+                        A) preset_list+=("youtube.com") ;;
+                        B) preset_list+=("twitch.tv") ;;
+                        C) preset_list+=("discord.com") ;;
+                        D) preset_list+=("instagram.com") ;;
+                        E) preset_list+=("linkedin.com" "licdn.com" "lnkd.in") ;;
+                        F) preset_list+=("tiktok.com") ;;
+                        G) preset_list+=("netflix.com") ;;
+                        H) preset_list+=("hulu.com") ;;
+                        I) preset_list+=("disneyplus.com") ;;
+                        J) preset_list+=("primevideo.com") ;;
+                        K) preset_list+=("max.com") ;;
+                        L) preset_list+=("spotify.com") ;;
+                        M) preset_list+=("paypal.com" "paypalobjects.com" "cardinalcommerce.com" "braintreegateway.com" "stripe.com" "online-metrix.net" "amazon.com" "shopify.com" "klarna.com" "affirm.com" "ebay.com" "chase.com" "bankofamerica.com" "wellsfargo.com") ;;
+                        N) preset_list+=("openai.com" "chatgpt.com" "claude.ai" "anthropic.com" "gemini.google.com" "perplexity.ai") ;;
+                    esac
+                done
+
                 if [[ ${#preset_list[@]} -gt 0 ]]; then
+                    local added_preset=0
                     for pd in "${preset_list[@]}"; do
-                        grep -q -i "^${pd}$" "$BYPASS_DOMAINS_FILE" 2>/dev/null || echo "$pd" >> "$BYPASS_DOMAINS_FILE"
+                        if ! grep -q -i "^${pd}$" "$BYPASS_DOMAINS_FILE" 2>/dev/null; then
+                            echo "$pd" >> "$BYPASS_DOMAINS_FILE"
+                            added_preset=$((added_preset + 1))
+                        fi
                     done
+                    echo -e "${GREEN}[✔] Added ${added_preset} domain(s) from selected service(s).${NC}"
                     apply_server_side_split_and_payment_engine
+                else
+                    echo -e "${RED}No valid services selected.${NC}"
                 fi
                 ;;
             4)
@@ -1583,7 +1779,7 @@ domain_split_tunnel_menu() {
 }
 
 # ------------------------------------------------------------------------------
-# 8. Modular Sub-script Fetcher & Settings Management
+# 9. Modular Sub-script Fetcher & Settings Management
 # ------------------------------------------------------------------------------
 fetch_and_run() {
     local script_name="$1"
