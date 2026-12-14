@@ -1,251 +1,254 @@
-#!/bin/bash
-set -euo pipefail
+#!/usr/bin/env bash
+# Split tunneling for WireGuard: keep the whitelist working.
+#
+# Why the old whitelist failed:
+#   1. domains were written but nothing recalculated AllowedIPs
+#   2. the old helper script (domain_bypass.sh) was never installed
+#   3. 'www.' hosts and IP changes were never followed
+#   4. grep matched unescaped dots, so 'max.com' also matched 'maxXcom'
+#
+# How this works: WireGuard cannot exclude routes. So we resolve each
+# whitelisted domain, then write AllowedIPs = "everything minus those IPs".
 
-GREEN='\033[0;32m'
-PURPLE='\033[0;35m'
-RED='\033[0;31m'
-NC='\033[0m'
+set -Eeuo pipefail
+umask 077
 
-BYPASS_FILE="/etc/wireguard/bypass_domains.txt"
-SETTINGS_FILE="/root/easy_wireguard/settings.conf"
+BASE_DIR="${BASE_DIR:-/root/easy_wireguard}"
+WG_DIR="${WG_DIR:-/etc/wireguard}"
+DOMAIN_FILE="${WG_DIR}/bypass_domains.txt"
+RESOLVED_FILE="${WG_DIR}/bypass_resolved.txt"
+ALLOWED_FILE="${WG_DIR}/split_allowed_ips.txt"
+CLIENT_DIR="${BASE_DIR}/clients"
+MAX_PREFIXES="${MAX_PREFIXES:-8000}"
 
-if [[ "$EUID" -ne 0 ]]; then
-    echo -e "${RED}Security Error: Please run this script as root (sudo).${NC}"
-    exit 1
-fi
+log()  { printf '%s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
 
-init_bypass() {
-    if [[ ! -f "$BYPASS_FILE" ]]; then
-        mkdir -p /etc/wireguard
-        touch "$BYPASS_FILE"
-        chmod 600 "$BYPASS_FILE"
+die() { warn "$*"; exit 1; }
+
+valid_domain() { [[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$ ]]; }
+
+normalize_domain() {
+    local d="$1"
+    d="${d,,}"
+    d="${d#http://}"; d="${d#https://}"
+    d="${d%%/*}"; d="${d%%:*}"; d="${d%.}"
+    printf '%s' "$d"
+}
+
+ensure_domain_file() {
+    mkdir -p "$WG_DIR"
+    [[ -f "$DOMAIN_FILE" ]] || install -m 600 /dev/null "$DOMAIN_FILE"
+}
+
+add_domains() {
+    local tmp changed=0
+    ensure_domain_file
+    tmp=$(mktemp)
+    cp -a "$DOMAIN_FILE" "$tmp"
+    for raw in "$@"; do
+        dom=$(normalize_domain "$raw")
+        if ! valid_domain "$dom"; then
+            warn "not a valid domain: $raw"
+            continue
+        fi
+        if grep -Fxq -- "$dom" "$tmp"; then
+            continue
+        fi
+        printf '%s\n' "$dom" >> "$tmp"
+        changed=1
+        log "added: $dom"
+    done
+    if (( changed )); then
+        sort -u "$tmp" > "$DOMAIN_FILE"
+        chmod 600 "$DOMAIN_FILE"
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+remove_domains() {
+    local tmp
+    ensure_domain_file
+    tmp=$(mktemp)
+    cp -a "$DOMAIN_FILE" "$tmp"
+    for raw in "$@"; do
+        dom=$(normalize_domain "$raw")
+        if grep -Fxq -- "$dom" "$tmp"; then
+            grep -Fxv -- "$dom" "$tmp" > "${tmp}.new" || true
+            mv "${tmp}.new" "$tmp"
+            log "removed: $dom"
+        else
+            warn "not in whitelist: $dom"
+        fi
+    done
+    sort -u "$tmp" > "$DOMAIN_FILE"
+    chmod 600 "$DOMAIN_FILE"
+    rm -f "$tmp"
+}
+
+list_domains() {
+    ensure_domain_file
+    if [[ -s "$DOMAIN_FILE" ]]; then
+        cat "$DOMAIN_FILE"
+    else
+        log "(whitelist is empty)"
     fi
 }
 
-update_routes() {
-    echo -e "${GREEN}Calculating Split Tunneling AllowedIPs...${NC}"
-    cat << 'PY_CALC_EOF' | python3
-import ipaddress
-import socket
-import sys
-import glob
-import re
-
-SERVICE_MAP = {
-    "disneyplus.com": [
-        "disneyplus.com", "bamgrid.com", "dssott.com", "disney-plus.net",
-        "disneystreaming.com", "cdn.registerdisney.go.com",
-        "global.edge.bamgrid.com", "api.disneyplus.com", "auth.disneyplus.com",
-        "js-agent.newrelic.com", "bam.nr-data.net", "cws.conviva.com", "braze.com", "disney.com", "go.com",
-        "my.disney.com", "cdn.registerdisney.go.com", "registerdisney.go.com", "disneyid.disney.com"
-    ],
-    "netflix.com": [
-        "netflix.com", "netflix.net", "nflximg.net", "nflxext.com", "nflxso.net", "nflxvideo.net",
-        "api-global.netflix.com", "customerevents.netflix.com", "ichnaea.netflix.com", "dvd.netflix.com"
-    ],
-    "hulu.com": ["hulu.com", "huluim.com", "hulustream.com", "huluad.com"],
-    "primevideo.com": ["primevideo.com", "amazonvideo.com", "aiv-cdn.net", "aiv-delivery.net", "media-amazon.com", "amazon.com", "prime.com"],
-    "max.com": ["max.com", "hbomax.com", "hbomaxcdn.com", "hbo.com"],
-    "chatgpt.com": ["chatgpt.com", "openai.com", "auth0.com", "challenges.cloudflare.com", "chat.openai.com"],
-    "openai.com": ["chatgpt.com", "openai.com", "auth0.com", "challenges.cloudflare.com", "api.openai.com"],
-    "ticketmaster.com": ["ticketmaster.com", "livenation.com", "tmclient.ticketmaster.com"],
-    "chase.com": ["chase.com", "chasecdn.com"],
-    "bankofamerica.com": ["bankofamerica.com", "bofa.com", "bankofamerica.com.akadns.net"]
+resolve_one() {
+    local host="$1" out=""
+    if command -v dig >/dev/null 2>&1; then
+        out=$(dig +short +time=2 +tries=1 A "$host" 2>/dev/null | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || true)
+    fi
+    if [[ -z "$out" ]]; then
+        out=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)
+    fi
+    printf '%s\n' "$out" | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || true
 }
 
-def resolve_domain(domain):
-    try:
-        _, _, ips = socket.gethostbyname_ex(domain)
-        return ips
-    except Exception:
-        return []
+# Write AllowedIPs = 0.0.0.0/0 minus the whitelisted IPv4 addresses.
+compute_allowed_ips() {
+    local exclude_file="$1"
+    python3 - "$exclude_file" "$MAX_PREFIXES" <<'PY'
+import ipaddress, sys
 
-def main():
-    bypass_file = "/etc/wireguard/bypass_domains.txt"
-    settings_file = "/root/easy_wireguard/settings.conf"
-
-    try:
-        with open(bypass_file, "r") as f:
-            domains = [line.strip() for line in f if line.strip() and not line.startswith("#")]
-    except FileNotFoundError:
-        domains = []
-
-    expanded_domains = set()
-    for d in domains:
-        expanded_domains.add(d)
-        for k, v in SERVICE_MAP.items():
-            keyword = k.split('.')[0]
-            # Match if the user added the exact service domain, a subdomain of it,
-            # or just the service keyword (like 'netflix')
-            if d == k or d.endswith("." + k) or d == keyword:
-                expanded_domains.update(v)
-
-    ips_to_exclude = set()
-    prefixes = ["", "www.", "api.", "auth.", "login.", "cdn.", "global.edge.", "app."]
-    for d in expanded_domains:
-        for p in prefixes:
-            if d.startswith(p) and p != "":
-                host = d
-            else:
-                host = p + d
-            resolved = resolve_domain(host)
-            ips_to_exclude.update(resolved)
-
-    networks = [ipaddress.IPv4Network("0.0.0.0/0")]
-
-    for ip in ips_to_exclude:
-        exclude_net = ipaddress.IPv4Network(f"{ip}/32")
-        new_networks = []
-        for net in networks:
-            if exclude_net.subnet_of(net):
-                new_networks.extend(list(net.address_exclude(exclude_net)))
-            else:
-                new_networks.append(net)
-        networks = new_networks
-
-    collapsed = list(ipaddress.collapse_addresses(networks))
-
-    if not ips_to_exclude:
-        final_str = "0.0.0.0/1, 128.0.0.0/1"
-    else:
-        final_str = ", ".join(str(n) for n in collapsed)
-
-    try:
-        with open(settings_file, "r") as f:
-            lines = f.readlines()
-
-        with open(settings_file, "w") as f:
-            found = False
-            for line in lines:
-                if line.startswith("DEFAULT_ALLOWED_IPS="):
-                    f.write('DEFAULT_ALLOWED_IPS="' + final_str + '"\n')
-                    found = True
-                else:
-                    f.write(line)
-            if not found:
-                f.write('DEFAULT_ALLOWED_IPS="' + final_str + '"\n')
-        print("Updated AllowedIPs with " + str(len(ips_to_exclude)) + " bypassed IPs.")
-    except Exception as e:
-        print("Error updating settings: " + str(e))
-
-    # Process client configs separately
-    client_configs = glob.glob("/etc/wireguard/clients/*.conf")
-    for conf_path in client_configs:
+path, limit = sys.argv[1], int(sys.argv[2])
+addrs = set()
+with open(path) as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
         try:
-            with open(conf_path, "r") as cf:
-                c_lines = cf.readlines()
-            with open(conf_path, "w") as cf:
-                for line in c_lines:
-                    if re.match(r"^AllowedIPs\s*=", line):
-                        # Preserve IPv6 if it exists
-                        parts = line.split("=")[1].split(",")
-                        ipv6_parts = [p.strip() for p in parts if ":" in p]
-
-                        new_allowed = final_str
-                        if ipv6_parts:
-                            new_allowed += ", " + ", ".join(ipv6_parts)
-
-                        cf.write("AllowedIPs = " + new_allowed + "\n")
-                    else:
-                        cf.write(line)
-        except Exception:
+            addrs.add(ipaddress.IPv4Address(line))
+        except ValueError:
             pass
 
-if __name__ == "__main__":
-    main()
-PY_CALC_EOF
-    echo -e "${PURPLE}Note: Bypasses apply to newly added clients.${NC}"
-    echo -e "${PURPLE}To apply to existing clients, re-add them or update their AllowedIPs.${NC}"
+if not addrs:
+    print("0.0.0.0/0")
+    raise SystemExit(0)
+
+excluded = list(ipaddress.collapse_addresses(
+    ipaddress.IPv4Network(f"{a}/32") for a in addrs))
+
+result = []
+pool = [ipaddress.IPv4Network("0.0.0.0/0")]
+for net in excluded:
+    nxt = []
+    for part in pool:
+        if net.subnet_of(part):
+            nxt.extend(part.address_exclude(net))
+        elif part.subnet_of(net):
+            continue
+        else:
+            nxt.append(part)
+    pool = nxt
+
+result = list(ipaddress.collapse_addresses(pool))
+if len(result) > limit:
+    # Too many prefixes for a client config: keep the full tunnel.
+    print("0.0.0.0/0")
+    print(f"# too many prefixes ({len(result)}), full tunnel kept", file=sys.stderr)
+else:
+    print(f"# {len(addrs)} whitelisted IPs, {len(result)} prefixes", file=sys.stderr)
+    print(",".join(str(n) for n in result))
+PY
 }
 
-add_domain() {
-    echo -en "${GREEN}Enter domain to bypass (e.g., netflix.com): ${NC}"
-    read -r raw_domain
-    domain=$(echo "$raw_domain" | tr -cd '[:alnum:]_.-')
-    if [[ -n "$domain" ]]; then
-        if grep -Fxq "$domain" "$BYPASS_FILE" 2>/dev/null; then
-            echo -e "${PURPLE}Domain already in bypass list.${NC}"
-        else
-            echo "$domain" >> "$BYPASS_FILE"
-            echo -e "${GREEN}Added ${domain} to bypass list.${NC}"
-            update_routes
-        fi
+patch_client_configs() {
+    local ips_file="$1" ips cfg tmp
+    ips=$(grep -v '^#' "$ips_file" | tail -n1)
+    [[ -z "$ips" ]] && ips="0.0.0.0/0"
+    if [[ ! -d "$CLIENT_DIR" ]]; then
+        warn "no client directory: $CLIENT_DIR"
+        return 0
     fi
-}
-
-remove_domain() {
-    echo -e "${GREEN}Bypass List:${NC}"
-    if [[ ! -s "$BYPASS_FILE" ]]; then
-        echo "No domains in list."
-        return
-    fi
-    mapfile -t domains < "$BYPASS_FILE"
-    for i in "${!domains[@]}"; do
-        echo "[$i] ${domains[$i]}"
+    shopt -s nullglob
+    for cfg in "$CLIENT_DIR"/*.conf; do
+        tmp=$(mktemp)
+        awk -v ips="$ips" '
+            BEGIN { done = 0 }
+            /^[[:space:]]*[Aa]llowedIPs[[:space:]]*=/ {
+                if (!done) { print "AllowedIPs = " ips; done = 1 }
+                next
+            }
+            { print }
+            END { if (!done) print "AllowedIPs = " ips }
+        ' "$cfg" > "$tmp"
+        chmod 600 "$tmp"
+        mv "$tmp" "$cfg"
+        log "updated: $cfg"
     done
-    echo -en "${GREEN}Enter index to remove (or Enter to cancel): ${NC}"
-    read -r index
-    if [[ -n "$index" && "$index" =~ ^[0-9]+$ && "$index" -lt "${#domains[@]}" ]]; then
-        domain="${domains[$index]}"
-        sed -i "$((index + 1))d" "$BYPASS_FILE"
-        echo -e "${RED}Removed ${domain} from bypass list.${NC}"
-        update_routes
+    shopt -u nullglob
+}
+
+refresh() {
+    ensure_domain_file
+    : > "${RESOLVED_FILE}.tmp"
+    chmod 600 "${RESOLVED_FILE}.tmp"
+    local count=0 dom
+    while IFS= read -r dom; do
+        [[ -z "$dom" ]] && continue
+        valid_domain "$dom" || continue
+        for host in "$dom" "www.$dom"; do
+            while IFS= read -r ip; do
+                [[ -z "$ip" ]] && continue
+                printf '%s\n' "$ip" >> "${RESOLVED_FILE}.tmp"
+                count=$(( count + 1 ))
+            done < <(resolve_one "$host")
+        done
+    done < "$DOMAIN_FILE"
+    sort -u "${RESOLVED_FILE}.tmp" > "$RESOLVED_FILE"
+    rm -f "${RESOLVED_FILE}.tmp"
+    chmod 600 "$RESOLVED_FILE"
+    log "resolved ${count} addresses for $(wc -l < "$DOMAIN_FILE") domains"
+
+    if [[ ! -s "$RESOLVED_FILE" ]]; then
+        warn "no address resolved. Full tunnel kept."
+        printf '%s\n' "0.0.0.0/0" > "$ALLOWED_FILE"
+        chmod 600 "$ALLOWED_FILE"
+        patch_client_configs "$ALLOWED_FILE"
+        return 0
     fi
+
+    local ips
+    if ! ips=$(compute_allowed_ips "$RESOLVED_FILE" 2>/tmp/wg-split.err); then
+        warn "prefix computation failed: $(cat /tmp/wg-split.err)"
+        return 1
+    fi
+    cat /tmp/wg-split.err >&2 || true
+    printf '%s\n' "$ips" > "$ALLOWED_FILE"
+    chmod 600 "$ALLOWED_FILE"
+    patch_client_configs "$ALLOWED_FILE"
+
+    # Live clients: nothing to reload. AllowedIPs live in the client config.
+    log "allowed IPs written to $ALLOWED_FILE"
 }
 
-print_banner() {
-    echo -e "${PURPLE}======================================================${NC}"
-    echo -e "${GREEN}       🍪 Domain Bypass Manager (Split Tunneling)${NC}"
-    echo -e "${PURPLE}======================================================${NC}"
+usage() {
+    cat <<'EOF'
+Usage: domain_bypass.sh <command> [domains...]
+
+  --cli-update        resolve the whitelist and rewrite client AllowedIPs
+  --add DOMAIN...     add domains, then update
+  --remove DOMAIN...  remove domains, then update
+  --list              show the whitelist
+  --refresh           same as --cli-update
+EOF
 }
 
-print_menu() {
-    echo -e "${PURPLE}┌────────────────────────────────────────────────────┐${NC}"
-    echo -e "${PURPLE}│               Domain Bypass Actions                │${NC}"
-    echo -e "${PURPLE}├────────────────────────────────────────────────────┤${NC}"
-    echo -e "${PURPLE}│ ${NC}[1] Add domain to bypass                          ${PURPLE}│${NC}"
-    echo -e "${PURPLE}│ ${NC}[2] Remove domain from bypass                     ${PURPLE}│${NC}"
-    echo -e "${PURPLE}│ ${NC}[3] List bypass domains                           ${PURPLE}│${NC}"
-    echo -e "${PURPLE}│ ${NC}[4] Refresh/Apply routes                          ${PURPLE}│${NC}"
-    echo -e "${PURPLE}│ ${NC}[0] Back to Main Menu                             ${PURPLE}│${NC}"
-    echo -e "${PURPLE}└────────────────────────────────────────────────────┘${NC}"
+main() {
+    local cmd="${1:---cli-update}"
+    shift || true
+    case "$cmd" in
+        --add|-a)       add_domains "$@"; refresh ;;
+        --remove|-r)    remove_domains "$@"; refresh ;;
+        --list|-l)      list_domains ;;
+        --refresh|--cli-update|--update|-u) refresh ;;
+        -h|--help)      usage ;;
+        *)              usage; exit 1 ;;
+    esac
 }
 
-if [[ "${1:-}" == "--cli-update" ]]; then
-    init_bypass
-    update_routes
-    exit 0
-fi
-
-main_menu() {
-    init_bypass
-    while true; do
-        clear
-        print_banner
-        print_menu
-        echo -en "${GREEN}Option: ${NC}"
-        read -r opt
-        case "$opt" in
-            1) add_domain ;;
-            2) remove_domain ;;
-            3)
-                if [[ -f "$BYPASS_FILE" && -s "$BYPASS_FILE" ]]; then
-                    cat "$BYPASS_FILE"
-                else
-                    echo "No domains in list."
-                fi
-                ;;
-            4) update_routes ;;
-            0) break ;;
-            *) echo -e "${RED}Invalid option.${NC}" ;;
-        esac
-        if [[ "$opt" != "0" ]]; then
-            echo
-            read -n 1 -s -r -p "Press any key to continue..."
-        fi
-    done
-}
-
-if [[ "${1:-}" != "--cli-update" ]]; then
-    main_menu
-fi
+main "$@"
