@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================================
 # 🍪 Cookie's Easy WireGuard Manager
-#    (Simple AllowedIPs | True Server-Side Split Tunnel | Payment & Speed Tuned)
+#    (Hardened Security | Zero-Leak IP Geolocation | Verified Zero-Drop Engine)
 # ==============================================================================
 set -euo pipefail
 
@@ -16,58 +16,205 @@ NC='\033[0m'
 
 GIT_REPO='https://raw.githubusercontent.com/cookiebaits/cbwireguard/main'
 INSTALL_DIR="/root/easy_wireguard"
+RUNTIME_DIR="/run/easy_wireguard"
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 BYPASS_DOMAINS_FILE="${INSTALL_DIR}/bypass_domains.txt"
 SPLIT_MODE_FILE="${INSTALL_DIR}/split_mode.txt"
 DNSMASQ_WG_CONF="/etc/dnsmasq.d/99-wg-server-split.conf"
+ENGINE_SERVICE_FILE="/etc/systemd/system/easy-wireguard-engine.service"
+DNSMASQ_DROPIN_DIR="/etc/systemd/system/dnsmasq.service.d"
 DNSMASQ_PORT=53530
 REDSOCKS_PORT=12345
 WARP_SOCKS_PORT=40000
+
+DEFAULT_MTU="1420"
+DEFAULT_DNS="1.1.1.1, 8.8.8.8"
+DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
+
+WG0_IP="10.8.0.1"
+WG0_SUBNET="10.8.0.0/24"
+WG0_EXTRA_SUBNETS=()
 
 if [[ "$EUID" -ne 0 ]]; then
     echo -e "${RED}Security Error: Please run this script as root (sudo bash $0).${NC}"
     exit 1
 fi
 
-init_environment() {
-    if [[ ! -d "$INSTALL_DIR" ]]; then
-        mkdir -p "$INSTALL_DIR"
+umask 077
+
+cleanup_runtime_secrets() {
+    rm -f "${RUNTIME_DIR}/last_client_pass" "${RUNTIME_DIR}/split_summary" \
+          /tmp/.wg_last_client_pass /tmp/.wg_split_summary 2>/dev/null || true
+}
+trap cleanup_runtime_secrets EXIT INT TERM
+
+# ------------------------------------------------------------------------------
+# Validation & Safe Settings Loader (No eval / No untrusted source)
+# ------------------------------------------------------------------------------
+validate_mtu() {
+    local mtu="$1"
+    [[ "$mtu" =~ ^[0-9]+$ ]] && (( mtu >= 1280 && mtu <= 1500 ))
+}
+
+validate_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS='.'
+    local -a octets
+    read -ra octets <<< "$ip"
+    local o
+    for o in "${octets[@]}"; do
+        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+    done
+    return 0
+}
+
+validate_dns_list() {
+    local raw="$1"
+    local count=0
+    local item
+    local IFS=','
+    local -a parts
+    read -ra parts <<< "$raw"
+    for item in "${parts[@]}"; do
+        item=$(echo "$item" | tr -d ' \t\r\n')
+        [[ -z "$item" ]] && continue
+        validate_ipv4 "$item" || return 1
+        count=$((count + 1))
+    done
+    (( count > 0 ))
+}
+
+validate_cidr_list() {
+    local raw="$1"
+    local count=0
+    local item
+    local IFS=','
+    local -a parts
+    read -ra parts <<< "$raw"
+    for item in "${parts[@]}"; do
+        item=$(echo "$item" | tr -d ' \t\r\n')
+        [[ -z "$item" ]] && continue
+        [[ "$item" == */* ]] || return 1
+        local ip_part="${item%/*}"
+        local mask_part="${item#*/}"
+        validate_ipv4 "$ip_part" || return 1
+        [[ "$mask_part" =~ ^[0-9]+$ ]] && (( mask_part >= 0 && mask_part <= 32 )) || return 1
+        count=$((count + 1))
+    done
+    (( count > 0 ))
+}
+
+sanitize_domain() {
+    local raw="$1"
+    local d
+    d=$(echo "$raw" | sed -e 's|^[[:space:]]*||' -e 's|[[:space:]]*$||' -e 's|^https*://||' -e 's|/.*$||' -e 's|:.*$||' | tr '[:upper:]' '[:lower:]')
+    if [[ "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] && (( ${#d} <= 253 )); then
+        echo "$d"
+        return 0
     fi
-    chmod 700 "$INSTALL_DIR"
+    return 1
+}
+
+write_settings_file() {
+    local tmp_settings
+    tmp_settings=$(mktemp "${INSTALL_DIR}/.settings.XXXXXX")
+    chmod 600 "$tmp_settings"
+    cat <<EOF > "$tmp_settings"
+DEFAULT_MTU=${DEFAULT_MTU}
+DEFAULT_DNS="${DEFAULT_DNS}"
+DEFAULT_ALLOWED_IPS="${DEFAULT_ALLOWED_IPS}"
+EOF
+    mv -f "$tmp_settings" "$SETTINGS_FILE"
+    chmod 600 "$SETTINGS_FILE"
+}
+
+load_settings_safely() {
+    [[ ! -f "$SETTINGS_FILE" ]] && return 0
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="${val%\"}"
+        val="${val#\"}"
+        val="${val%\'}"
+        val="${val#\'}"
+        case "$key" in
+            DEFAULT_MTU)
+                if validate_mtu "$val"; then
+                    DEFAULT_MTU="$val"
+                fi
+                ;;
+            DEFAULT_DNS)
+                if validate_dns_list "$val"; then
+                    DEFAULT_DNS="$val"
+                fi
+                ;;
+            DEFAULT_ALLOWED_IPS)
+                if [[ "$val" != *"0.0.0.0/2"* && ${#val} -le 60 ]] && validate_cidr_list "$val"; then
+                    DEFAULT_ALLOWED_IPS="$val"
+                fi
+                ;;
+        esac
+    done < "$SETTINGS_FILE"
+}
+
+merge_setup_split_domains() {
+    mkdir -p "$INSTALL_DIR"
+    touch "$BYPASS_DOMAINS_FILE"
+    chmod 600 "$BYPASS_DOMAINS_FILE" 2>/dev/null || true
+
+    local src_file
+    for src_file in /etc/wireguard/split_domains.txt /etc/wireguard/bypass_domains.txt; do
+        [[ ! -f "$src_file" ]] && continue
+        local raw_line clean_d
+        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            [[ -z "$raw_line" || "$raw_line" == \#* ]] && continue
+            if clean_d=$(sanitize_domain "$raw_line"); then
+                if ! grep -q -i -F -x "$clean_d" "$BYPASS_DOMAINS_FILE" 2>/dev/null; then
+                    echo "$clean_d" >> "$BYPASS_DOMAINS_FILE"
+                fi
+            fi
+        done < "$src_file"
+    done
+}
+
+init_environment() {
+    mkdir -p "$INSTALL_DIR" "$RUNTIME_DIR"
+    chmod 700 "$INSTALL_DIR" "$RUNTIME_DIR"
 
     if [[ ! -f "$SETTINGS_FILE" ]]; then
-        cat <<EOF > "$SETTINGS_FILE"
-DEFAULT_MTU=1420
-DEFAULT_DNS="1.1.1.1, 8.8.8.8"
-DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
-EOF
-        chmod 600 "$SETTINGS_FILE"
+        write_settings_file
     else
-        sed -i 's/^DEFAULT_MTU=1360/DEFAULT_MTU=1420/' "$SETTINGS_FILE" 2>/dev/null || true
-        # Always clean any old fragmented multi-CIDR AllowedIPs back to simple full-tunnel
-        if grep -q "0.0.0.0/2" "$SETTINGS_FILE" 2>/dev/null || [[ $(grep "^DEFAULT_ALLOWED_IPS=" "$SETTINGS_FILE" 2>/dev/null | wc -c || echo 0) -gt 60 ]]; then
-            sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"|' "$SETTINGS_FILE" 2>/dev/null || true
+        load_settings_safely
+        if [[ "$DEFAULT_MTU" == "1360" ]]; then
+            DEFAULT_MTU="1420"
         fi
+        write_settings_file
     fi
 
     if [[ ! -f "$BYPASS_DOMAINS_FILE" ]]; then
         touch "$BYPASS_DOMAINS_FILE"
     fi
+    chmod 600 "$BYPASS_DOMAINS_FILE" 2>/dev/null || true
+
     if [[ ! -f "$SPLIT_MODE_FILE" ]]; then
         echo "BYPASS" > "$SPLIT_MODE_FILE"
+    fi
+    chmod 600 "$SPLIT_MODE_FILE" 2>/dev/null || true
+
+    if [[ -d /etc/wireguard ]]; then
+        chmod 700 /etc/wireguard 2>/dev/null || true
+        chmod 600 /etc/wireguard/*.conf 2>/dev/null || true
     fi
     return 0
 }
 
 init_environment
 
-if [[ -f "$SETTINGS_FILE" ]]; then
-    # shellcheck source=/dev/null
-    source "$SETTINGS_FILE"
-fi
-
 # ------------------------------------------------------------------------------
-# Helper Functions: Progress Bar, Clear Stripping & OpenSSL Config Encryption
+# Helper Functions: Progress Bar, Safe Fetch, Clear Stripping & OpenSSL (FD-Safe)
 # ------------------------------------------------------------------------------
 show_progress_bar() {
     local percent="$1"
@@ -94,6 +241,25 @@ strip_clear_from_script() {
     fi
 }
 
+safe_fetch_script() {
+    local script_name="$1"
+    local dest_path="$2"
+    local tmp_dl
+    tmp_dl=$(mktemp "${INSTALL_DIR}/.dl_${script_name}.XXXXXX")
+    chmod 700 "$tmp_dl"
+
+    if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 15 "${GIT_REPO}/${script_name}" -o "$tmp_dl" 2>/dev/null; then
+        if [[ -s "$tmp_dl" ]] && head -n 1 "$tmp_dl" | grep -q '^#!'; then
+            strip_clear_from_script "$tmp_dl"
+            mv -f "$tmp_dl" "$dest_path"
+            chmod 700 "$dest_path"
+            return 0
+        fi
+    fi
+    rm -f "$tmp_dl" 2>/dev/null || true
+    return 1
+}
+
 safe_ipt_del() {
     local cmd="$1"
     shift
@@ -106,18 +272,33 @@ safe_ipt_del() {
     done
 }
 
+# Re-anchor a jump rule cleanly at position 1 so it is never buried below DROP/UFW
+ensure_ipt_jump_top() {
+    local table="$1"
+    local chain="$2"
+    shift 2
+    if [[ "$table" == "filter" ]]; then
+        safe_ipt_del iptables -D "$chain" "$@"
+        iptables -w 2 -I "$chain" 1 "$@" 2>/dev/null || true
+    else
+        safe_ipt_del iptables -t "$table" -D "$chain" "$@"
+        iptables -w 2 -t "$table" -I "$chain" 1 "$@" 2>/dev/null || true
+    fi
+}
+
+# Pass credentials over file descriptor 3 so secrets NEVER appear in ps /proc/cmdline
 decrypt_conf_file() {
     local enc_file="$1"
     local pass="$2"
     local out=""
-    out=$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass "pass:${pass}" -in "$enc_file" 2>/dev/null || true)
+    out=$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass fd:3 -in "$enc_file" 3< <(printf '%s\n' "$pass") 2>/dev/null || true)
     if [[ "$out" == *"[Interface]"* ]]; then
-        echo "$out"
+        printf '%s' "$out"
         return 0
     fi
-    out=$(openssl enc -d -aes-256-cbc -pbkdf2 -pass "pass:${pass}" -in "$enc_file" 2>/dev/null || true)
+    out=$(openssl enc -d -aes-256-cbc -pbkdf2 -pass fd:3 -in "$enc_file" 3< <(printf '%s\n' "$pass") 2>/dev/null || true)
     if [[ "$out" == *"[Interface]"* ]]; then
-        echo "$out"
+        printf '%s' "$out"
         return 0
     fi
     return 1
@@ -127,17 +308,171 @@ encrypt_conf_file() {
     local content="$1"
     local enc_file="$2"
     local pass="$3"
-    echo -n "$content" | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -pass "pass:${pass}" -out "$enc_file" 2>/dev/null || \
-    echo -n "$content" | openssl enc -aes-256-cbc -salt -pbkdf2 -pass "pass:${pass}" -out "$enc_file" 2>/dev/null
-    chmod 600 "$enc_file" 2>/dev/null || true
+    local tmp_enc
+    tmp_enc=$(mktemp "${INSTALL_DIR}/.enc.XXXXXX")
+    chmod 600 "$tmp_enc"
+    if printf '%s' "$content" | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -pass fd:3 -out "$tmp_enc" 3< <(printf '%s\n' "$pass") 2>/dev/null || \
+       printf '%s' "$content" | openssl enc -aes-256-cbc -salt -pbkdf2 -pass fd:3 -out "$tmp_enc" 3< <(printf '%s\n' "$pass") 2>/dev/null; then
+        mv -f "$tmp_enc" "$enc_file"
+        chmod 600 "$enc_file" 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$tmp_enc" 2>/dev/null || true
+    return 1
+}
+
+# Accurately detect wg0 IPv4 address AND every WireGuard client subnet
+# Inspects: live wg0 address, wg0.conf [Interface]/[Peer], AND live `wg show wg0 allowed-ips`
+get_wg0_ip_and_subnet() {
+    local conf_path="${1:-/etc/wireguard/wg0.conf}"
+    WG0_IP="10.8.0.1"
+    WG0_SUBNET="10.8.0.0/24"
+    WG0_EXTRA_SUBNETS=()
+
+    local live_cidr=""
+    if command -v ip &>/dev/null; then
+        live_cidr=$(ip -4 -o addr show dev wg0 2>/dev/null | awk '{print $4}' | head -n1 || true)
+    fi
+
+    local live_peers=""
+    if command -v wg &>/dev/null; then
+        live_peers=$(wg show wg0 allowed-ips 2>/dev/null || true)
+    fi
+
+    if command -v python3 &>/dev/null; then
+        local py_out
+        py_out=$(python3 - "$conf_path" "$live_cidr" "$live_peers" << 'PY_WG_NET_EOF'
+import sys, os, re, ipaddress
+
+conf_path = sys.argv[1]
+live_cidr = sys.argv[2].strip()
+live_peers = sys.argv[3]
+
+wg_ip = None
+primary_net = None
+subnets = []
+
+def add_net(cidr_str, is_interface=False):
+    global wg_ip, primary_net
+    tok = cidr_str.strip()
+    if not tok or ':' in tok or tok.startswith('0.0.0.0/'):
+        return
+    try:
+        if '/' not in tok:
+            tok = tok + '/24'
+        iface = ipaddress.ip_interface(tok)
+        if iface.version != 4:
+            return
+        if is_interface and wg_ip is None:
+            wg_ip = str(iface.ip)
+        if iface.network.prefixlen >= 31:
+            net = ipaddress.ip_network(f"{iface.ip}/24", strict=False)
+        else:
+            net = iface.network
+        net_s = str(net)
+        if is_interface and primary_net is None:
+            primary_net = net_s
+        if net_s not in subnets:
+            subnets.append(net_s)
+    except ValueError:
+        pass
+
+if live_cidr:
+    add_net(live_cidr, is_interface=True)
+
+if os.path.isfile(conf_path):
+    section = ""
+    with open(conf_path, 'r', encoding='utf-8', errors='replace') as f:
+        for raw in f:
+            line = raw.split('#', 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                section = line.lower()
+                continue
+            if '=' not in line:
+                continue
+            k, v = [p.strip() for p in line.split('=', 1)]
+            kl = k.lower()
+            if section == '[interface]' and kl == 'address':
+                for part in v.split(','):
+                    add_net(part, is_interface=True)
+            elif section == '[peer]' and kl == 'allowedips':
+                for part in v.split(','):
+                    add_net(part, is_interface=False)
+
+for raw_line in live_peers.splitlines():
+    parts = raw_line.split()
+    if len(parts) >= 2:
+        for tok in parts[1:]:
+            for sub in tok.split(','):
+                add_net(sub, is_interface=False)
+
+if not wg_ip:
+    wg_ip = "10.8.0.1"
+if not primary_net:
+    primary_net = str(ipaddress.ip_network(f"{wg_ip}/24", strict=False))
+if primary_net not in subnets:
+    subnets.insert(0, primary_net)
+
+p_obj = ipaddress.ip_network(primary_net)
+extras = []
+for s in subnets:
+    if s == primary_net:
+        continue
+    s_obj = ipaddress.ip_network(s)
+    if not s_obj.subnet_of(p_obj):
+        extras.append(s)
+
+print(f"IP={wg_ip}")
+print(f"SUBNET={primary_net}")
+print("EXTRAS=" + ",".join(extras))
+PY_WG_NET_EOF
+)
+        local line
+        while IFS= read -r line; do
+            case "$line" in
+                IP=*) WG0_IP="${line#IP=}" ;;
+                SUBNET=*) WG0_SUBNET="${line#SUBNET=}" ;;
+                EXTRAS=*)
+                    local ex="${line#EXTRAS=}"
+                    if [[ -n "$ex" ]]; then
+                        local IFS=','
+                        read -ra WG0_EXTRA_SUBNETS <<< "$ex"
+                    fi
+                    ;;
+            esac
+        done <<< "$py_out"
+    else
+        local fallback_cidr="$live_cidr"
+        if [[ -z "$fallback_cidr" && -f "$conf_path" ]]; then
+            fallback_cidr=$(grep -iE "^[[:space:]]*Address[[:space:]]*=" "$conf_path" 2>/dev/null | head -n1 | awk -F'=' '{print $2}' | tr ',' '\n' | grep -E '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | tr -d ' \t\r\n' || true)
+        fi
+        if [[ -n "$fallback_cidr" ]]; then
+            local ip_only="${fallback_cidr%/*}"
+            if validate_ipv4 "$ip_only"; then
+                WG0_IP="$ip_only"
+                WG0_SUBNET="${ip_only%.*}.0/24"
+            fi
+        fi
+    fi
+}
+
+get_default_wan_nic() {
+    local nic=""
+    nic=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}' || true)
+    if [[ -z "$nic" || "$nic" == "wg0" ]]; then
+        nic=$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev" && $(i+1) != "wg0") {print $(i+1); exit}}' || true)
+    fi
+    echo "${nic:-eth0}"
 }
 
 # ------------------------------------------------------------------------------
 # 1. Server-Side Egress Helper for Datacenter-Blocked Split Domains (e.g. LinkedIn)
-#    Uses passive localhost SOCKS5 (127.0.0.1:40000) + redsocks (127.0.0.1:12345)
-#    ONLY for wg_split_v4 TCP traffic. Never touches host routing or eth0!
+#    Binds redsocks strictly to wg0_ip (NEVER 0.0.0.0) so WAN cannot reach it!
 # ------------------------------------------------------------------------------
 ensure_split_egress_bridge() {
+    local wg0_bind_ip="${1:-127.0.0.1}"
     local dom_count
     dom_count=$(awk '!/^(#|[[:space:]]*$)/ {c++} END {print c+0}' "$BYPASS_DOMAINS_FILE" 2>/dev/null || echo 0)
     if [[ "$dom_count" -eq 0 ]]; then
@@ -146,13 +481,11 @@ ensure_split_egress_bridge() {
 
     export DEBIAN_FRONTEND=noninteractive
 
-    # 1. Ensure redsocks is installed for transparent TCP -> SOCKS5 bridging
     if ! command -v redsocks &>/dev/null && command -v apt-get &>/dev/null; then
         apt-get update -o Acquire::Languages=none -qq >/dev/null 2>&1 || true
         apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" redsocks >/dev/null 2>&1 || true
     fi
 
-    # 2. Ensure warp-cli is installed and running in passive SOCKS5 proxy mode (127.0.0.1:40000)
     if ! command -v warp-cli &>/dev/null && command -v apt-get &>/dev/null; then
         local arch="amd64"
         command -v dpkg &>/dev/null && arch=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
@@ -167,7 +500,7 @@ ensure_split_egress_bridge() {
             *) codename="jammy" ;;
         esac
         mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
-        curl -fsSL --connect-timeout 5 --max-time 10 https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg 2>/dev/null || true
+        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg 2>/dev/null || true
         echo "deb [arch=${arch} signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${codename} main" > /etc/apt/sources.list.d/cloudflare-client.list 2>/dev/null || true
         apt-get update -o Acquire::Timeout="8" -o Dir::Etc::sourcelist="sources.list.d/cloudflare-client.list" -o Dir::Etc::sourceparts="-" -qq >/dev/null 2>&1 || true
         apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" cloudflare-warp >/dev/null 2>&1 || true
@@ -175,15 +508,18 @@ ensure_split_egress_bridge() {
 
     if command -v warp-cli &>/dev/null; then
         systemctl enable --now warp-svc >/dev/null 2>&1 || true
-        sleep 0.5
-        warp-cli --accept-tos registration new >/dev/null 2>&1 || warp-cli --accept-tos register >/dev/null 2>&1 || echo "y" | warp-cli register >/dev/null 2>&1 || true
-        warp-cli --accept-tos mode proxy >/dev/null 2>&1 || warp-cli --accept-tos set-mode proxy >/dev/null 2>&1 || true
-        warp-cli --accept-tos proxy port "$WARP_SOCKS_PORT" >/dev/null 2>&1 || warp-cli --accept-tos set-proxy-port "$WARP_SOCKS_PORT" >/dev/null 2>&1 || true
-        warp-cli --accept-tos connect >/dev/null 2>&1 || warp-cli connect >/dev/null 2>&1 || true
+        if ! isPortInUse "$WARP_SOCKS_PORT" "tcp" || ! warp-cli status 2>/dev/null | grep -qi "Connected"; then
+            sleep 0.5
+            warp-cli --accept-tos registration new >/dev/null 2>&1 || warp-cli --accept-tos register >/dev/null 2>&1 || echo "y" | warp-cli register >/dev/null 2>&1 || true
+            warp-cli --accept-tos mode proxy >/dev/null 2>&1 || warp-cli --accept-tos set-mode proxy >/dev/null 2>&1 || true
+            warp-cli --accept-tos proxy port "$WARP_SOCKS_PORT" >/dev/null 2>&1 || warp-cli --accept-tos set-proxy-port "$WARP_SOCKS_PORT" >/dev/null 2>&1 || true
+            warp-cli --accept-tos connect >/dev/null 2>&1 || warp-cli connect >/dev/null 2>&1 || true
+        fi
     fi
 
     if command -v redsocks &>/dev/null; then
-        cat << EOF > /etc/redsocks.conf
+        local desired_rs_conf
+        desired_rs_conf=$(cat << EOF
 base {
     log_debug = off;
     log_info = off;
@@ -194,21 +530,49 @@ base {
     redirector = iptables;
 }
 redsocks {
-    local_ip = 0.0.0.0;
+    local_ip = ${wg0_bind_ip};
     local_port = ${REDSOCKS_PORT};
     ip = 127.0.0.1;
     port = ${WARP_SOCKS_PORT};
     type = socks5;
 }
 EOF
-        systemctl enable redsocks >/dev/null 2>&1 || true
-        timeout 5 systemctl restart redsocks >/dev/null 2>&1 || true
+)
+        local current_rs_conf=""
+        [[ -f /etc/redsocks.conf ]] && current_rs_conf=$(cat /etc/redsocks.conf 2>/dev/null || true)
+
+        if [[ "$current_rs_conf" != "$desired_rs_conf" ]] || ! systemctl is-active --quiet redsocks 2>/dev/null; then
+            printf '%s\n' "$desired_rs_conf" > /etc/redsocks.conf
+            chmod 640 /etc/redsocks.conf 2>/dev/null || true
+            systemctl enable redsocks >/dev/null 2>&1 || true
+            timeout 5 systemctl restart redsocks >/dev/null 2>&1 || true
+        fi
     fi
 }
 
 # ------------------------------------------------------------------------------
-# 2. Server Forwarding, Zero-Hop TTL, QUIC Fallback & Payment Engine
+# 2. Server Forwarding, NAT, Zero-Hop TTL, IPv6 Leak Lock & Stability
+#    Guarantees wg0 is UP, NAT covers every detected wg0 subnet, and jump rules
+#    are anchored at position 1 so UFW/Docker/host rules never block traffic.
 # ------------------------------------------------------------------------------
+ensure_wg0_interface_up() {
+    [[ ! -f /etc/wireguard/wg0.conf ]] && return 0
+
+    chmod 600 /etc/wireguard/wg0.conf 2>/dev/null || true
+
+    if grep -q "ttl-set 64" /etc/wireguard/wg0.conf 2>/dev/null; then
+        sed -i 's|-A POSTROUTING -o [^ ]* -j TTL --ttl-set 64|-I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1|g' /etc/wireguard/wg0.conf 2>/dev/null || true
+        sed -i 's|-D POSTROUTING -o [^ ]* -j TTL --ttl-set 64|-D PREROUTING -i wg0 -j TTL --ttl-inc 1|g' /etc/wireguard/wg0.conf 2>/dev/null || true
+    fi
+    if grep -q "TTL --ttl-inc 1" /etc/wireguard/wg0.conf 2>/dev/null; then
+        sed -i -E '/TTL --ttl-inc 1/ { /\|\|[[:space:]]*true/! s|$| || true| }' /etc/wireguard/wg0.conf 2>/dev/null || true
+    fi
+
+    if ! ip link show wg0 >/dev/null 2>&1; then
+        timeout 10 systemctl restart wg-quick@wg0 >/dev/null 2>&1 || timeout 10 wg-quick up wg0 >/dev/null 2>&1 || true
+    fi
+}
+
 ensure_server_forwarding_active() {
     modprobe tcp_bbr >/dev/null 2>&1 || true
     modprobe iptable_nat >/dev/null 2>&1 || true
@@ -217,27 +581,44 @@ ensure_server_forwarding_active() {
     modprobe ipt_TTL >/dev/null 2>&1 || true
     modprobe nf_conntrack >/dev/null 2>&1 || true
 
+    ensure_wg0_interface_up
+
     local sysctl_file="/etc/sysctl.d/99-wireguard-forward.conf"
-    cat << 'SYSCTL_EOF' > "$sysctl_file"
+    local desired_sysctl
+    desired_sysctl=$(cat << 'SYSCTL_EOF'
+# WireGuard Forwarding & Hardening
 net.ipv4.ip_forward = 1
 net.ipv4.conf.all.forwarding = 1
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.tcp_syncookies = 1
 
+# Prevent IPv6 forwarding leaks on IPv4-only VPN tunnel
+net.ipv6.conf.all.forwarding = 0
+net.ipv6.conf.default.forwarding = 0
+
+# Low-Jitter, Drop-Resistant Buffer & Queue Tuning (VPS-Safe Sizing)
 net.core.default_qdisc = fq
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.rmem_default = 1048576
-net.core.wmem_default = 1048576
-net.core.optmem_max = 2048000
-net.ipv4.tcp_rmem = 4096 87380 67108864
-net.ipv4.tcp_wmem = 4096 65536 67108864
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.optmem_max = 1048576
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
-net.core.netdev_max_backlog = 50000
-net.core.somaxconn = 32768
-net.ipv4.tcp_max_syn_backlog = 32768
+net.core.netdev_max_backlog = 16384
+net.core.somaxconn = 16384
+net.ipv4.tcp_max_syn_backlog = 16384
 
+# Path MTU Discovery & Connection Stability
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
@@ -247,72 +628,187 @@ net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.ip_local_port_range = 10240 65535
 SYSCTL_EOF
+)
 
     if lsmod 2>/dev/null | grep -q bbr || grep -q bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-        echo "net.ipv4.tcp_congestion_control = bbr" >> "$sysctl_file"
+        desired_sysctl="${desired_sysctl}"$'\n'"net.ipv4.tcp_congestion_control = bbr"
+    fi
+
+    local current_sysctl=""
+    [[ -f "$sysctl_file" ]] && current_sysctl=$(cat "$sysctl_file" 2>/dev/null || true)
+    if [[ "$current_sysctl" != "$desired_sysctl" ]]; then
+        printf '%s\n' "$desired_sysctl" > "$sysctl_file"
+        chmod 644 "$sysctl_file"
+        sysctl -p "$sysctl_file" >/dev/null 2>&1 || true
     fi
 
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.all.forwarding=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.wg0.rp_filter=0 >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_max=262144 >/dev/null 2>&1 || true
-    sysctl --system -q >/dev/null 2>&1 || sysctl -p "$sysctl_file" >/dev/null 2>&1 || true
 
     local def_nic
-    def_nic=$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | head -n1 || echo "eth0")
-
-    if command -v ethtool &>/dev/null && [[ -n "$def_nic" ]]; then
-        ethtool -K "$def_nic" tx on rx on sg on tso on gso on gro on >/dev/null 2>&1 || true
-    fi
+    def_nic=$(get_default_wan_nic)
+    get_wg0_ip_and_subnet
 
     if [[ -f /etc/wireguard/wg0.conf ]]; then
-        # Strip any hardcoded --ttl-set 64 from wg0.conf (which breaks Windows TTL=128 on LinkedIn & payment sites)
-        if grep -q "ttl-set 64" /etc/wireguard/wg0.conf 2>/dev/null; then
-            sed -i 's/-A POSTROUTING -o [^ ]* -j TTL --ttl-set 64/-I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1/g' /etc/wireguard/wg0.conf 2>/dev/null || true
-            sed -i 's/-D POSTROUTING -o [^ ]* -j TTL --ttl-set 64/-D PREROUTING -i wg0 -j TTL --ttl-inc 1/g' /etc/wireguard/wg0.conf 2>/dev/null || true
+        if ! grep -iE "^[[:space:]]*Address[[:space:]]*=.*:" /etc/wireguard/wg0.conf 2>/dev/null; then
+            sysctl -w net.ipv6.conf.wg0.disable_ipv6=1 >/dev/null 2>&1 || true
         fi
 
         local wg_port
         wg_port=$(grep -iE "^[[:space:]]*ListenPort[[:space:]]*=" /etc/wireguard/wg0.conf 2>/dev/null | awk -F'=' '{print $2}' | tr -d ' \t\r\n' || true)
-        if [[ -n "$wg_port" && "$wg_port" =~ ^[0-9]+$ ]]; then
-            iptables -C INPUT -p udp --dport "$wg_port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport "$wg_port" -j ACCEPT 2>/dev/null || true
-        fi
 
-        # Remove any live --ttl-set 64 rules in POSTROUTING
         safe_ipt_del iptables -t mangle -D POSTROUTING -o "$def_nic" -j TTL --ttl-set 64
         safe_ipt_del iptables -t mangle -D POSTROUTING -j TTL --ttl-set 64
 
-        # Zero-Hop TTL Preservation: Windows stays 128, Mac/iOS/Android stays 64
-        iptables -t mangle -C PREROUTING -i wg0 -j TTL --ttl-inc 1 2>/dev/null || \
-            iptables -t mangle -I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1 2>/dev/null || true
+        # --- Dedicated Mangle Chains (Zero-Hop TTL + TCPMSS Clamping) ---
+        iptables -w 2 -t mangle -N WG_MANGLE_PRE 2>/dev/null || iptables -w 2 -t mangle -F WG_MANGLE_PRE 2>/dev/null || true
+        ensure_ipt_jump_top mangle PREROUTING -i wg0 -j WG_MANGLE_PRE
+        iptables -w 2 -t mangle -A WG_MANGLE_PRE -j TTL --ttl-inc 1 2>/dev/null || true
 
-        # Reject UDP 443 (QUIC) on wg0 so browsers instantly use TCP 443 with TCPMSS clamping
-        iptables -C FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || \
-            iptables -I FORWARD 1 -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
+        iptables -w 2 -t mangle -N WG_MANGLE_FWD 2>/dev/null || iptables -w 2 -t mangle -F WG_MANGLE_FWD 2>/dev/null || true
+        ensure_ipt_jump_top mangle FORWARD -o wg0 -j WG_MANGLE_FWD
+        ensure_ipt_jump_top mangle FORWARD -i wg0 -j WG_MANGLE_FWD
+        iptables -w 2 -t mangle -A WG_MANGLE_FWD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
-        iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 2 -i wg0 -j ACCEPT 2>/dev/null || true
-        iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 3 -o wg0 -j ACCEPT 2>/dev/null || true
+        safe_ipt_del iptables -t mangle -D PREROUTING -i wg0 -j TTL --ttl-inc 1
+        safe_ipt_del iptables -t mangle -D FORWARD -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+        safe_ipt_del iptables -t mangle -D FORWARD -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
-        iptables -t mangle -C FORWARD -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-            iptables -t mangle -I FORWARD 1 -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-        iptables -t mangle -C FORWARD -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-            iptables -t mangle -I FORWARD 2 -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+        # --- Dedicated Filter INPUT Chain (WireGuard UDP + Internal Service Isolation) ---
+        iptables -w 2 -N WG_INPUT 2>/dev/null || iptables -w 2 -F WG_INPUT 2>/dev/null || true
+        ensure_ipt_jump_top filter INPUT -j WG_INPUT
+        if [[ -n "$wg_port" && "$wg_port" =~ ^[0-9]+$ ]]; then
+            iptables -w 2 -A WG_INPUT -p udp --dport "$wg_port" -j ACCEPT 2>/dev/null || true
+            if command -v ufw &>/dev/null && timeout 3 ufw status 2>/dev/null | grep -q "Status: active"; then
+                timeout 5 ufw allow "${wg_port}/udp" >/dev/null 2>&1 || true
+            fi
+        fi
+        iptables -w 2 -A WG_INPUT -p icmp --icmp-type fragmentation-needed -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_INPUT -i wg0 -p udp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_INPUT -i wg0 -p tcp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_INPUT -i wg0 -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_INPUT ! -i lo -p udp --dport "$DNSMASQ_PORT" -j DROP 2>/dev/null || true
+        iptables -w 2 -A WG_INPUT ! -i lo -p tcp --dport "$DNSMASQ_PORT" -j DROP 2>/dev/null || true
+        iptables -w 2 -A WG_INPUT ! -i lo -p tcp --dport "$REDSOCKS_PORT" -j DROP 2>/dev/null || true
 
+        # --- Dedicated IPv4 FORWARD Chain (Re-Anchored at Top: PMTUD + Conntrack + QUIC Fallback) ---
+        iptables -w 2 -N WG_FWD 2>/dev/null || iptables -w 2 -F WG_FWD 2>/dev/null || true
+        ensure_ipt_jump_top filter FORWARD -o wg0 -j WG_FWD
+        ensure_ipt_jump_top filter FORWARD -i wg0 -j WG_FWD
+
+        iptables -w 2 -A WG_FWD -p icmp --icmp-type fragmentation-needed -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_FWD -p icmp --icmp-type time-exceeded -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_FWD -p icmp --icmp-type parameter-problem -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_FWD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
+        if command -v ipset &>/dev/null; then
+            if ipset list -n 2>/dev/null | grep -qx "wg_payment_v4"; then
+                iptables -w 2 -A WG_FWD -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT 2>/dev/null || true
+                iptables -w 2 -A WG_FWD -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT 2>/dev/null || true
+            fi
+            if ipset list -n 2>/dev/null | grep -qx "wg_split_v4"; then
+                iptables -w 2 -A WG_FWD -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT 2>/dev/null || true
+                iptables -w 2 -A WG_FWD -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT 2>/dev/null || true
+            fi
+        fi
+        iptables -w 2 -A WG_FWD -i wg0 -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -A WG_FWD -o wg0 -j ACCEPT 2>/dev/null || true
+
+        safe_ipt_del iptables -D FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+        safe_ipt_del iptables -D FORWARD -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT
+        safe_ipt_del iptables -D FORWARD -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT
+        safe_ipt_del iptables -D FORWARD -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT
+        safe_ipt_del iptables -D FORWARD -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT
+
+        # --- Dedicated IPv4 NAT POSTROUTING Chain (Covers ALL Detected WireGuard Subnets) ---
         if [[ -n "$def_nic" ]]; then
-            iptables -t nat -C POSTROUTING -o "$def_nic" -j MASQUERADE 2>/dev/null || \
-                iptables -t nat -I POSTROUTING 1 -o "$def_nic" -j MASQUERADE 2>/dev/null || true
+            iptables -w 2 -t nat -N WG_NAT_POST 2>/dev/null || iptables -w 2 -t nat -F WG_NAT_POST 2>/dev/null || true
+            ensure_ipt_jump_top nat POSTROUTING -o "$def_nic" -j WG_NAT_POST
+            iptables -w 2 -t nat -A WG_NAT_POST -s "$WG0_SUBNET" -j MASQUERADE 2>/dev/null || true
+            if [[ ${#WG0_EXTRA_SUBNETS[@]} -gt 0 ]]; then
+                local extra_sub
+                for extra_sub in "${WG0_EXTRA_SUBNETS[@]}"; do
+                    [[ -n "$extra_sub" ]] && iptables -w 2 -t nat -A WG_NAT_POST -s "$extra_sub" -j MASQUERADE 2>/dev/null || true
+                done
+            fi
+        fi
+
+        # --- IPv6 Data-Leak Prevention on IPv4-Only Tunnel ---
+        if command -v ip6tables &>/dev/null; then
+            ip6tables -w 2 -C FORWARD -i wg0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || \
+                ip6tables -w 2 -I FORWARD 1 -i wg0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+            ip6tables -w 2 -C FORWARD -o wg0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || \
+                ip6tables -w 2 -I FORWARD 2 -o wg0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+            ip6tables -w 2 -C INPUT -i wg0 -j DROP 2>/dev/null || \
+                ip6tables -w 2 -I INPUT 1 -i wg0 -j DROP 2>/dev/null || true
         fi
     fi
 }
 
+install_persistence_units() {
+    local self_path
+    self_path=$(readlink -f "$0" 2>/dev/null || echo "${INSTALL_DIR}/easy_wireguard.sh")
+    if [[ -f "$self_path" && "$self_path" != "${INSTALL_DIR}/easy_wireguard.sh" ]]; then
+        cp -f "$self_path" "${INSTALL_DIR}/easy_wireguard.sh" 2>/dev/null || true
+        chmod 700 "${INSTALL_DIR}/easy_wireguard.sh" 2>/dev/null || true
+    fi
+
+    if command -v dnsmasq &>/dev/null && [[ -d /etc/systemd/system ]]; then
+        mkdir -p "$DNSMASQ_DROPIN_DIR"
+        cat << 'EOF' > "${DNSMASQ_DROPIN_DIR}/10-wg-stability.conf"
+[Service]
+Restart=on-failure
+RestartSec=2
+EOF
+    fi
+
+    if [[ -f "${INSTALL_DIR}/easy_wireguard.sh" && -d /etc/systemd/system ]]; then
+        cat << EOF > "$ENGINE_SERVICE_FILE"
+[Unit]
+Description=Cookie Easy WireGuard Privacy & Stability Engine
+After=network-online.target wg-quick@wg0.service dnsmasq.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash ${INSTALL_DIR}/easy_wireguard.sh --apply-engine
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "$ENGINE_SERVICE_FILE"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable easy-wireguard-engine.service >/dev/null 2>&1 || true
+    fi
+}
+
+verify_dnsmasq_live_on_wg0() {
+    local wg0_ip="$1"
+    systemctl is-active --quiet dnsmasq 2>/dev/null || return 1
+    if command -v dig &>/dev/null; then
+        local ans=""
+        ans=$(dig +time=2 +tries=1 +short @"${wg0_ip}" -p "${DNSMASQ_PORT}" cloudflare.com A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+        [[ -n "$ans" ]] && return 0
+        return 1
+    fi
+    if command -v ss &>/dev/null; then
+        ss -uln 2>/dev/null | grep -qE "(${wg0_ip}|0\.0\.0\.0):${DNSMASQ_PORT}[[:space:]]" && return 0
+    fi
+    return 1
+}
+
 apply_server_side_split_and_payment_engine() {
-    echo -e "\n${CYAN}${BOLD}[*] Applying Server-Side Split Tunneling & Payment Gateway Optimization...${NC}"
+    echo -e "\n${CYAN}${BOLD}[*] Applying Server-Side Privacy, Split Tunneling & Stability Engine...${NC}"
 
-    ensure_server_forwarding_active
+    show_progress_bar 15 "Checking wg0, dnsmasq, ipset, and DNS utilities..."
+    ensure_wg0_interface_up
 
-    show_progress_bar 15 "Checking dnsmasq, ipset, and DNS utilities..."
     for tool_pkg in "dnsmasq:dnsmasq" "ipset:ipset" "dig:dnsutils" "python3:python3"; do
         local bin="${tool_pkg%%:*}"
         local pkg="${tool_pkg##*:}"
@@ -324,26 +820,20 @@ apply_server_side_split_and_payment_engine() {
     done
 
     if command -v ipset &>/dev/null; then
-        ipset create wg_payment_v4 hash:net family inet 2>/dev/null || true
-        ipset create wg_split_v4 hash:net family inet 2>/dev/null || true
-        ipset flush wg_split_v4 2>/dev/null || true
+        ipset create wg_payment_v4 hash:net family inet -exist 2>/dev/null || true
+        ipset create wg_split_v4 hash:net family inet -exist 2>/dev/null || true
     fi
 
-    local wg0_ip="10.8.0.1"
-    if [[ -f /etc/wireguard/wg0.conf ]]; then
-        local cfg_ip
-        cfg_ip=$(grep -iE "^[[:space:]]*Address[[:space:]]*=" /etc/wireguard/wg0.conf 2>/dev/null | head -n1 | awk -F'=' '{print $2}' | cut -d',' -f1 | cut -d'/' -f1 | tr -d ' \t\r\n' || true)
-        [[ -n "$cfg_ip" ]] && wg0_ip="$cfg_ip"
-    fi
-    local live_wg_ip
-    live_wg_ip=$(ip -4 -o addr show dev wg0 2>/dev/null | awk '{print $4}' | cut -d'/' -f1 | head -n1 || true)
-    [[ -n "$live_wg_ip" ]] && wg0_ip="$live_wg_ip"
+    get_wg0_ip_and_subnet
+    local wg0_ip="$WG0_IP"
 
-    mkdir -p /etc/wireguard
+    mkdir -p /etc/wireguard "$RUNTIME_DIR"
+    chmod 700 /etc/wireguard "$RUNTIME_DIR"
     [[ ! -f "$BYPASS_DOMAINS_FILE" ]] && touch "$BYPASS_DOMAINS_FILE"
     cp -f "$BYPASS_DOMAINS_FILE" /etc/wireguard/split_domains.txt 2>/dev/null || true
+    chmod 600 /etc/wireguard/split_domains.txt 2>/dev/null || true
 
-    show_progress_bar 40 "Building payment & split-tunnel DNS + IPSet rules on server..."
+    show_progress_bar 40 "Resolving payment & split-tunnel sets atomically (zero drop)..."
 
     local has_dnsmasq_ipset=0
     local has_filter_aaaa=0
@@ -352,8 +842,12 @@ apply_server_side_split_and_payment_engine() {
         dnsmasq --help 2>&1 | grep -q "filter-AAAA" && has_filter_aaaa=1
     fi
 
-    python3 - "$BYPASS_DOMAINS_FILE" "$SETTINGS_FILE" "$DNSMASQ_WG_CONF" "$DNSMASQ_PORT" "$wg0_ip" "$has_dnsmasq_ipset" "$has_filter_aaaa" << 'PY_SERVER_SPLIT_EOF'
+    local summary_file="${RUNTIME_DIR}/split_summary"
+    rm -f "$summary_file"
+
+    python3 - "$BYPASS_DOMAINS_FILE" "$SETTINGS_FILE" "$DNSMASQ_WG_CONF" "$DNSMASQ_PORT" "$wg0_ip" "$has_dnsmasq_ipset" "$has_filter_aaaa" "$summary_file" << 'PY_SERVER_SPLIT_EOF'
 import sys, os, re, socket, subprocess, ipaddress
+from concurrent.futures import ThreadPoolExecutor
 
 domains_file = sys.argv[1]
 settings_file = sys.argv[2]
@@ -362,6 +856,9 @@ dnsmasq_port = sys.argv[4]
 wg0_ip = sys.argv[5]
 has_ipset = int(sys.argv[6]) == 1
 has_filter_aaaa = int(sys.argv[7]) == 1
+summary_file = sys.argv[8]
+
+DOMAIN_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$')
 
 PAYMENT_DOMAINS = [
     "paypal.com", "www.paypal.com", "c.paypal.com", "b.stats.paypal.com", "t.paypal.com",
@@ -393,8 +890,8 @@ if os.path.isfile(domains_file):
         for line in f:
             d = line.strip().lower()
             if d and not d.startswith('#'):
-                d = re.sub(r'^https?://', '', d).split('/')[0].strip()
-                if d and d not in user_domains:
+                d = re.sub(r'^https?://', '', d).split('/')[0].split(':')[0].strip()
+                if d and DOMAIN_RE.match(d) and len(d) <= 253 and d not in user_domains:
                     user_domains.append(d)
 
 expanded_user = set()
@@ -485,22 +982,25 @@ if os.path.isfile(settings_file):
 
 os.makedirs(os.path.dirname(dnsmasq_conf), exist_ok=True)
 conf_lines = [
-    "# Cookie Easy WireGuard - Server-Side Split Tunnel & Payment Engine",
+    "# Cookie Easy WireGuard - Privacy, Geo-Lock & Split Tunnel DNS Engine",
     f"port={dnsmasq_port}",
     f"listen-address=127.0.0.1,{wg0_ip}",
     "bind-dynamic",
     "no-resolv",
     "no-poll",
-    "no-edns0",
+    "edns-packet-max=1232",
     "bogus-priv",
+    "stop-dns-rebind",
+    "rebind-localhost-ok",
     "cache-size=10000",
     "dns-forward-max=1000",
-    # Disable browser DoH bypass so Chrome/Edge/Firefox always use wg0 DNS
+    # Prevent browser DoH & Apple Private Relay from bypassing VPS IP geolocation
     "server=/use-application-dns.net/",
     "server=/_dns.resolver.arpa/",
+    "server=/mask.icloud.com/",
+    "server=/mask-h2.icloud.com/",
 ]
 
-# Always filter AAAA on wg0 because wg0 is IPv4-only (prevents IPv6 hangs on LinkedIn & checkouts)
 if has_filter_aaaa:
     conf_lines.append("filter-AAAA")
 
@@ -511,65 +1011,95 @@ for pdom in sorted(set(PAYMENT_DOMAINS)):
     conf_lines.append(f"server=/{pdom}/1.1.1.1")
     conf_lines.append(f"server=/{pdom}/8.8.8.8")
     if has_ipset:
-        conf_lines.append(f"ipset=/.{pdom}/wg_payment_v4")
+        conf_lines.append(f"ipset=/{pdom}/wg_payment_v4")
 
 for sdom in sorted(expanded_user):
     conf_lines.append(f"server=/{sdom}/1.1.1.1")
     conf_lines.append(f"server=/{sdom}/8.8.8.8")
     if has_ipset:
-        conf_lines.append(f"ipset=/.{sdom}/wg_split_v4")
+        conf_lines.append(f"ipset=/{sdom}/wg_split_v4")
 
-with open(dnsmasq_conf, 'w', encoding='utf-8') as f:
-    f.write('\n'.join(conf_lines) + '\n')
+new_conf_text = '\n'.join(conf_lines) + '\n'
+old_conf_text = ""
+if os.path.isfile(dnsmasq_conf):
+    with open(dnsmasq_conf, 'r', encoding='utf-8', errors='replace') as f:
+        old_conf_text = f.read()
 
-# Pre-populate PayPal & Payment CIDRs
+if old_conf_text != new_conf_text:
+    tmp_conf = dnsmasq_conf + ".tmp"
+    with open(tmp_conf, 'w', encoding='utf-8') as f:
+        f.write(new_conf_text)
+    os.chmod(tmp_conf, 0o644)
+    os.replace(tmp_conf, dnsmasq_conf)
+
 PAYMENT_CIDRS = [
     "64.4.240.0/21", "66.211.168.0/21", "173.0.80.0/20", "173.224.160.0/19",
     "185.177.52.0/22", "192.148.20.0/23", "198.54.120.0/22", "216.113.160.0/19"
 ]
-for cidr in PAYMENT_CIDRS:
-    subprocess.run(['ipset', 'add', 'wg_payment_v4', cidr, '-exist'], stderr=subprocess.DEVNULL)
 
-# If linkedin.com is in split domains, pre-populate all official LinkedIn AS12447 & Azure FrontDoor CIDRs
-if has_linkedin:
-    LINKEDIN_CIDRS = [
-        "108.174.0.0/16", "144.2.0.0/19", "185.63.144.0/22", "199.101.160.0/22",
-        "216.52.16.0/20", "216.52.20.0/22", "216.52.24.0/22", "65.156.227.0/24",
-        "8.247.168.0/24", "13.107.42.0/24", "150.171.22.0/24"
-    ]
-    for lcidr in LINKEDIN_CIDRS:
-        subprocess.run(['ipset', 'add', 'wg_split_v4', lcidr, '-exist'], stderr=subprocess.DEVNULL)
+LINKEDIN_CIDRS = [
+    "108.174.0.0/16", "144.2.0.0/19", "185.63.144.0/22", "199.101.160.0/22",
+    "216.52.16.0/20", "216.52.20.0/22", "216.52.24.0/22", "65.156.227.0/24",
+    "8.247.168.0/24", "13.107.42.0/24", "150.171.22.0/24"
+]
 
-def resolve_into_ipset(domain_list, set_name):
-    resolved_count = 0
-    for dom in domain_list:
-        ips = set()
+def resolve_single_domain(dom):
+    ips = set()
+    try:
+        for res in socket.getaddrinfo(dom, None, socket.AF_INET):
+            ip_obj = ipaddress.IPv4Address(res[4][0])
+            if ip_obj.is_global and not ip_obj.is_private:
+                ips.add(str(ip_obj))
+    except Exception:
+        pass
+    for resolver in ('1.1.1.1', '8.8.8.8'):
         try:
-            for res in socket.getaddrinfo(dom, None, socket.AF_INET):
-                ip_obj = ipaddress.IPv4Address(res[4][0])
-                if ip_obj.is_global and not ip_obj.is_private:
-                    ips.add(str(ip_obj))
+            out = subprocess.check_output(
+                ['dig', '+time=1', '+tries=1', '+short', f'@{resolver}', dom, 'A'],
+                stderr=subprocess.DEVNULL, text=True, timeout=2
+            )
+            for tok in out.splitlines():
+                try:
+                    ip_obj = ipaddress.IPv4Address(tok.strip())
+                    if ip_obj.is_global and not ip_obj.is_private:
+                        ips.add(str(ip_obj))
+                except ValueError:
+                    pass
         except Exception:
             pass
-        for resolver in ['1.1.1.1', '8.8.8.8']:
-            try:
-                out = subprocess.check_output(
-                    ['dig', '+time=1', '+tries=1', '+short', f'@{resolver}', dom, 'A'],
-                    stderr=subprocess.DEVNULL, text=True, timeout=2
-                )
-                for tok in out.splitlines():
-                    try:
-                        ip_obj = ipaddress.IPv4Address(tok.strip())
-                        if ip_obj.is_global and not ip_obj.is_private:
-                            ips.add(str(ip_obj))
-                    except ValueError:
-                        pass
-            except Exception:
-                pass
-        for ip_s in ips:
-            subprocess.run(['ipset', 'add', set_name, f"{ip_s}/24", '-exist'], stderr=subprocess.DEVNULL)
-            resolved_count += 1
-    return resolved_count
+    return {f"{ip_s}/24" for ip_s in ips}
+
+def resolve_parallel(domain_list):
+    subnets = set()
+    if not domain_list:
+        return subnets
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for res_set in ex.map(resolve_single_domain, domain_list):
+            subnets.update(res_set)
+    return subnets
+
+def atomic_swap_ipset(target_name, cidrs):
+    tmp_name = f"{target_name}_tmp"
+    lines = [
+        f"create {target_name} hash:net family inet -exist",
+        f"create {tmp_name} hash:net family inet -exist",
+        f"flush {tmp_name}",
+    ]
+    for cidr in sorted(cidrs):
+        lines.append(f"add {tmp_name} {cidr} -exist")
+    lines.append(f"swap {tmp_name} {target_name}")
+    lines.append(f"destroy {tmp_name}")
+    try:
+        subprocess.run(
+            ['ipset', 'restore', '-!'],
+            input='\n'.join(lines) + '\n',
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10
+        )
+    except Exception:
+        pass
 
 core_pay_list = [
     "paypal.com", "www.paypal.com", "c.paypal.com", "b.stats.paypal.com", "api-m.paypal.com",
@@ -577,18 +1107,25 @@ core_pay_list = [
     "centinelapi.cardinalcommerce.com", "stripe.com", "api.stripe.com", "js.stripe.com",
     "m.stripe.network", "braintreegateway.com", "h.online-metrix.net", "amazon.com", "www.amazon.com"
 ]
-pay_ips_added = resolve_into_ipset(core_pay_list, 'wg_payment_v4')
-split_ips_added = resolve_into_ipset(sorted(expanded_user), 'wg_split_v4')
 
-with open('/tmp/.wg_split_summary', 'w', encoding='utf-8') as sf:
-    sf.write(f"  \033[0;32m├─ Payment Shield:\033[0m    {len(PAYMENT_DOMAINS)} payment/3DS/fraud domains whitelisted ({pay_ips_added} live subnets)\n")
-    sf.write(f"  \033[0;32m├─ Split Domains:\033[0m     {len(user_domains)} custom domain(s) active on server ({split_ips_added} live subnets in wg_split_v4)\n")
+pay_resolved = resolve_parallel(core_pay_list)
+pay_all = set(PAYMENT_CIDRS) | pay_resolved
+atomic_swap_ipset('wg_payment_v4', pay_all)
+
+split_resolved = resolve_parallel(sorted(expanded_user))
+split_all = set(split_resolved)
+if has_linkedin:
+    split_all.update(LINKEDIN_CIDRS)
+atomic_swap_ipset('wg_split_v4', split_all)
+
+with open(summary_file, 'w', encoding='utf-8') as sf:
+    sf.write(f"  \033[0;32m├─ Payment Shield:\033[0m    {len(PAYMENT_DOMAINS)} payment/3DS/fraud domains whitelisted ({len(pay_all)} active subnets)\n")
+    sf.write(f"  \033[0;32m├─ Split Domains:\033[0m     {len(user_domains)} custom domain(s) active on server ({len(split_all)} active subnets in wg_split_v4)\n")
 PY_SERVER_SPLIT_EOF
 
-    show_progress_bar 70 "Starting server-side DNS resolver & split-tunnel egress bridge..."
+    show_progress_bar 70 "Verifying DNS resolver, NAT subnet & firewall chains..."
 
-    # Ensure split egress bridge (redsocks -> 127.0.0.1:40000) is ready if custom split domains are configured
-    ensure_split_egress_bridge
+    ensure_split_egress_bridge "$wg0_ip"
 
     rm -f /etc/dnsmasq.d/00-stealth-privacy.conf /etc/dnsmasq.d/wg_split.conf /etc/dnsmasq.d/00-wg-location-stealth.conf 2>/dev/null || true
 
@@ -600,68 +1137,145 @@ PY_SERVER_SPLIT_EOF
         if ! dnsmasq --test -C "$DNSMASQ_WG_CONF" >/dev/null 2>&1; then
             sed -i '/^filter-AAAA/d' "$DNSMASQ_WG_CONF" 2>/dev/null || true
         fi
-        systemctl enable dnsmasq >/dev/null 2>&1 || true
-        timeout 5 systemctl restart dnsmasq >/dev/null 2>&1 || true
-
-        if command -v dig &>/dev/null && dig +time=1 +tries=1 @127.0.0.1 -p "$DNSMASQ_PORT" cloudflare.com A >/dev/null 2>&1; then
-            dnsmasq_ok=1
+        if ! dnsmasq --test -C "$DNSMASQ_WG_CONF" >/dev/null 2>&1; then
+            sed -i 's/^bind-dynamic$/bind-interfaces/' "$DNSMASQ_WG_CONF" 2>/dev/null || true
+        fi
+        if dnsmasq --test >/dev/null 2>&1; then
+            systemctl enable dnsmasq >/dev/null 2>&1 || true
+            timeout 5 systemctl restart dnsmasq >/dev/null 2>&1 || true
+            sleep 0.3
+            if verify_dnsmasq_live_on_wg0 "$wg0_ip"; then
+                dnsmasq_ok=1
+            fi
         fi
     fi
 
-    # Clean previous PREROUTING NAT redirect rules
+    ensure_server_forwarding_active
+
+    # --- Dedicated NAT PREROUTING Chain (Only redirects DNS if live dig on wg0_ip PASSED!) ---
+    iptables -w 2 -t nat -N WG_NAT_PRE 2>/dev/null || iptables -w 2 -t nat -F WG_NAT_PRE 2>/dev/null || true
+    ensure_ipt_jump_top nat PREROUTING -i wg0 -j WG_NAT_PRE
+
     safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p udp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
     safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
     safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p tcp -m set --match-set wg_payment_v4 dst -j RETURN
     safe_ipt_del iptables -t nat -D PREROUTING -i wg0 -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT"
 
     if [[ "$dnsmasq_ok" -eq 1 ]]; then
-        iptables -C INPUT -i wg0 -p udp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT 1 -i wg0 -p udp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || true
-        iptables -C INPUT -i wg0 -p tcp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT 2 -i wg0 -p tcp --dport "$DNSMASQ_PORT" -j ACCEPT 2>/dev/null || true
-
-        iptables -t nat -I PREROUTING 1 -i wg0 -p udp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT" 2>/dev/null || true
-        iptables -t nat -I PREROUTING 2 -i wg0 -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT" 2>/dev/null || true
+        iptables -w 2 -t nat -A WG_NAT_PRE -p udp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT" 2>/dev/null || true
+        iptables -w 2 -t nat -A WG_NAT_PRE -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT" 2>/dev/null || true
     fi
 
     local bridge_active=0
-    if isPortInUse "$WARP_SOCKS_PORT" "tcp" && isPortInUse "$REDSOCKS_PORT" "tcp"; then
+    local dom_count
+    dom_count=$(awk '!/^(#|[[:space:]]*$)/ {c++} END {print c+0}' "$BYPASS_DOMAINS_FILE" 2>/dev/null || echo 0)
+    if [[ "$dom_count" -gt 0 ]] && \
+       isPortInUse "$WARP_SOCKS_PORT" "tcp" && \
+       isPortInUse "$REDSOCKS_PORT" "tcp" && \
+       command -v warp-cli &>/dev/null && \
+       warp-cli status 2>/dev/null | grep -qi "Connected"; then
         bridge_active=1
-    fi
-
-    if command -v ipset &>/dev/null; then
-        # Priority FORWARD allow rules (above any geo/anti-VPN filter)
-        safe_ipt_del iptables -D FORWARD -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT
-        safe_ipt_del iptables -D FORWARD -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT
-        safe_ipt_del iptables -D FORWARD -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT
-        safe_ipt_del iptables -D FORWARD -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT
-
-        iptables -I FORWARD 2 -i wg0 -m set --match-set wg_payment_v4 dst -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 3 -o wg0 -m set --match-set wg_payment_v4 src -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 4 -i wg0 -m set --match-set wg_split_v4 dst -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 5 -o wg0 -m set --match-set wg_split_v4 src -j ACCEPT 2>/dev/null || true
-
-        # If the split egress bridge (redsocks -> 127.0.0.1:40000) is active:
-        # 1. Payment domains (wg_payment_v4) RETURN immediately so they ALWAYS use native static VPS IP (eth0)
-        # 2. Split domains (wg_split_v4, e.g. linkedin.com) redirect to redsocks so they bypass datacenter ASN blocks!
-        if [[ "$bridge_active" -eq 1 ]]; then
-            iptables -C INPUT -i wg0 -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT 1 -i wg0 -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT 2>/dev/null || true
-            iptables -t nat -A PREROUTING -i wg0 -p tcp -m set --match-set wg_payment_v4 dst -j RETURN 2>/dev/null || true
-            iptables -t nat -A PREROUTING -i wg0 -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT" 2>/dev/null || true
+        if command -v ipset &>/dev/null; then
+            iptables -w 2 -t nat -A WG_NAT_PRE -p tcp -m set --match-set wg_payment_v4 dst -j RETURN 2>/dev/null || true
+            iptables -w 2 -t nat -A WG_NAT_PRE -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT" 2>/dev/null || true
         fi
     fi
 
-    show_progress_bar 100 "Server-side split tunneling & payment engine active!"
-    if [[ -f /tmp/.wg_split_summary ]]; then
-        cat /tmp/.wg_split_summary
-        rm -f /tmp/.wg_split_summary
+    install_persistence_units
+
+    local def_nic
+    def_nic=$(get_default_wan_nic)
+
+    show_progress_bar 100 "Server-side privacy, NAT & stability engine verified!"
+    if [[ -f "$summary_file" ]]; then
+        cat "$summary_file"
+        rm -f "$summary_file"
+    fi
+    echo -e "  ${GREEN}├─ Tunnel & NAT:${NC}      wg0=${WG0_IP} | NAT Subnet=${WG0_SUBNET} -> ${def_nic} (ip_forward=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo '?'))"
+    if [[ "$dnsmasq_ok" -eq 1 ]]; then
+        echo -e "  ${GREEN}├─ VPS DNS Lock:${NC}      VERIFIED live on ${wg0_ip}:${DNSMASQ_PORT} (IPv6-Filtered + DoH/Private-Relay Locked)"
+    else
+        echo -e "  ${YELLOW}├─ VPS DNS Lock:${NC}      Direct tunnel passthrough (dnsmasq not bound on ${wg0_ip}:${DNSMASQ_PORT}; zero blackhole)"
     fi
     if [[ "$bridge_active" -eq 1 ]]; then
-        echo -e "  ${GREEN}└─ Server Split Egress:${NC} Active (Split domains bypass VPS datacenter ASN; Client AllowedIPs stays simple!)"
+        echo -e "  ${GREEN}└─ Server Split Egress:${NC} Active (WARP Connected; all non-split traffic locked to VPS IP)"
     else
-        echo -e "  ${GREEN}└─ Server DNS & TTL:${NC}    Zero-Hop OS TTL + QUIC Fallback + Payment DNS active on port ${DNSMASQ_PORT}"
+        echo -e "  ${GREEN}└─ Geo-IP & Leak Lock:${NC}  100% of tunnel traffic locked to VPS IP + IPv6 Blocked + Zero-Hop TTL"
     fi
+}
+
+# Lightweight non-disruptive check on menu start (avoids flushing ipsets or restarting dnsmasq)
+ensure_engine_healthy_quiet() {
+    [[ ! -f /etc/wireguard/wg0.conf ]] && return 0
+    if ! ip link show wg0 >/dev/null 2>&1 || \
+       ! iptables -w 2 -t nat -L WG_NAT_POST >/dev/null 2>&1 || \
+       ! iptables -w 2 -L WG_FWD >/dev/null 2>&1; then
+        apply_server_side_split_and_payment_engine >/dev/null 2>&1 || true
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 2B. Live Traffic Flow Diagnostics & Auto-Fix Tool (Menu Option [8])
+# ------------------------------------------------------------------------------
+diagnose_and_autofix_traffic() {
+    echo -e "\n${CYAN}${BOLD}=================================================================${NC}"
+    echo -e "${CYAN}${BOLD}   🩺 Live WireGuard Traffic Flow Diagnostics & Auto-Fix         ${NC}"
+    echo -e "${CYAN}${BOLD}=================================================================${NC}"
+
+    if [[ ! -f /etc/wireguard/wg0.conf ]]; then
+        echo -e "${RED}[✘] /etc/wireguard/wg0.conf not found. Run Option [1] Setup WireGuard server first.${NC}"
+        return 1
+    fi
+
+    apply_server_side_split_and_payment_engine
+
+    get_wg0_ip_and_subnet
+    local def_nic
+    def_nic=$(get_default_wan_nic)
+    local wg_port
+    wg_port=$(grep -iE "^[[:space:]]*ListenPort[[:space:]]*=" /etc/wireguard/wg0.conf 2>/dev/null | awk -F'=' '{print $2}' | tr -d ' \t\r\n' || echo "51820")
+
+    echo -e "\n${WHITE}${BOLD}--- Live Kernel & Network Verification ---${NC}"
+    if ip link show wg0 >/dev/null 2>&1; then
+        echo -e "  ${GREEN}[✔] Interface wg0:${NC}     UP (${WG0_IP}, Subnet: ${WG0_SUBNET}, Port: ${wg_port}/udp)"
+    else
+        echo -e "  ${RED}[✘] Interface wg0:${NC}     DOWN — check 'journalctl -u wg-quick@wg0 -n 20'"
+    fi
+
+    local ipf
+    ipf=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)
+    if [[ "$ipf" == "1" ]]; then
+        echo -e "  ${GREEN}[✔] IPv4 Forwarding:${NC}   Enabled (1)"
+    else
+        echo -e "  ${RED}[✘] IPv4 Forwarding:${NC}   Disabled (${ipf})"
+    fi
+
+    if iptables -w 2 -t nat -S WG_NAT_POST 2>/dev/null | grep -q "MASQUERADE"; then
+        echo -e "  ${GREEN}[✔] NAT Masquerade:${NC}    Active on ${def_nic} for ${WG0_SUBNET}"
+    else
+        echo -e "  ${RED}[✘] NAT Masquerade:${NC}    Missing in WG_NAT_POST!"
+    fi
+
+    if iptables -w 2 -S FORWARD 2>/dev/null | head -n 4 | grep -q "WG_FWD"; then
+        echo -e "  ${GREEN}[✔] FORWARD Chain:${NC}     WG_FWD anchored at top of FORWARD"
+    else
+        echo -e "  ${YELLOW}[!] FORWARD Chain:${NC}     WG_FWD not at top of FORWARD"
+    fi
+
+    if verify_dnsmasq_live_on_wg0 "$WG0_IP"; then
+        echo -e "  ${GREEN}[✔] VPS DNS Resolver:${NC}  Answering live queries on ${WG0_IP}:${DNSMASQ_PORT}"
+    else
+        echo -e "  ${YELLOW}[!] VPS DNS Resolver:${NC}  Bypassed (direct NAT DNS passthrough active; no blackhole)"
+    fi
+
+    if command -v wg &>/dev/null; then
+        echo -e "\n${WHITE}${BOLD}--- WireGuard Live Peer & Handshake Status ---${NC}"
+        wg show wg0 2>/dev/null || echo -e "${RED}Unable to query wg0.${NC}"
+    fi
+
+    echo -e "\n${WHITE}${BOLD}--- Live Packet Counters (FORWARD & NAT) ---${NC}"
+    iptables -w 2 -L WG_FWD -nv 2>/dev/null | head -n 12 || true
+    iptables -w 2 -t nat -L WG_NAT_POST -nv 2>/dev/null || true
 }
 
 # ------------------------------------------------------------------------------
@@ -698,15 +1312,47 @@ isPortInUse() {
 }
 
 # ------------------------------------------------------------------------------
-# 4. Pre-Install Cleanup, Hijack Purge & Deep Uninstaller (Guarded Single Run)
+# 4. Pre-Install Cleanup, Targeted Rule Purge & Deep Uninstaller
 # ------------------------------------------------------------------------------
+cleanup_custom_wg_chains() {
+    local def_nic
+    def_nic=$(get_default_wan_nic)
+    local iface
+    for iface in "$@"; do
+        safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -j WG_NAT_PRE
+        safe_ipt_del iptables -t mangle -D PREROUTING -i "$iface" -j WG_MANGLE_PRE
+        safe_ipt_del iptables -t mangle -D FORWARD -i "$iface" -j WG_MANGLE_FWD
+        safe_ipt_del iptables -t mangle -D FORWARD -o "$iface" -j WG_MANGLE_FWD
+        safe_ipt_del iptables -D FORWARD -i "$iface" -j WG_FWD
+        safe_ipt_del iptables -D FORWARD -o "$iface" -j WG_FWD
+    done
+    safe_ipt_del iptables -D INPUT -j WG_INPUT
+    safe_ipt_del iptables -t nat -D POSTROUTING -o "$def_nic" -j WG_NAT_POST
+    safe_ipt_del iptables -t nat -D POSTROUTING -j WG_NAT_POST
+
+    iptables -w 2 -t nat -F WG_NAT_PRE 2>/dev/null || true
+    iptables -w 2 -t nat -X WG_NAT_PRE 2>/dev/null || true
+    iptables -w 2 -t nat -F WG_NAT_POST 2>/dev/null || true
+    iptables -w 2 -t nat -X WG_NAT_POST 2>/dev/null || true
+    iptables -w 2 -t mangle -F WG_MANGLE_PRE 2>/dev/null || true
+    iptables -w 2 -t mangle -X WG_MANGLE_PRE 2>/dev/null || true
+    iptables -w 2 -t mangle -F WG_MANGLE_FWD 2>/dev/null || true
+    iptables -w 2 -t mangle -X WG_MANGLE_FWD 2>/dev/null || true
+    iptables -w 2 -F WG_FWD 2>/dev/null || true
+    iptables -w 2 -X WG_FWD 2>/dev/null || true
+    iptables -w 2 -F WG_INPUT 2>/dev/null || true
+    iptables -w 2 -X WG_INPUT 2>/dev/null || true
+}
+
 cleanupOldWireguard() {
     local mode="${1:-preinstall}"
 
-    if [[ "$mode" == "preinstall" && -f /tmp/.wg_cleanup_done ]]; then
+    if [[ "$mode" == "preinstall" && -f "${RUNTIME_DIR}/cleanup_done" ]]; then
         return 0
     fi
-    touch /tmp/.wg_cleanup_done
+    mkdir -p "$RUNTIME_DIR"
+    chmod 700 "$RUNTIME_DIR"
+    touch "${RUNTIME_DIR}/cleanup_done"
 
     echo -e "\n${CYAN}${BOLD}[*] Cleaning up existing WireGuard instances, routing hijacks, ports, and cache...${NC}"
 
@@ -784,8 +1430,8 @@ cleanupOldWireguard() {
     show_progress_bar 35 "Stopping WireGuard services and resetting settings.conf..."
     timeout 10 systemctl stop "wg-quick@*" >/dev/null 2>&1 || true
     timeout 10 systemctl disable "wg-quick@*" >/dev/null 2>&1 || true
-    timeout 5 systemctl stop cbwireguard-web >/dev/null 2>&1 || true
-    timeout 5 systemctl disable cbwireguard-web >/dev/null 2>&1 || true
+    timeout 5 systemctl stop cbwireguard-web easy-wireguard-engine >/dev/null 2>&1 || true
+    timeout 5 systemctl disable cbwireguard-web easy-wireguard-engine >/dev/null 2>&1 || true
 
     while ip rule del fwmark 0x51820 table 51820 2>/dev/null; do :; done
     ip route flush table 51820 2>/dev/null || true
@@ -798,11 +1444,9 @@ cleanupOldWireguard() {
         timeout 5 systemctl restart systemd-resolved >/dev/null 2>&1 || true
     fi
 
-    # Reset DEFAULT_ALLOWED_IPS in settings.conf so no 65-CIDR list is ever inherited
-    if [[ -f "$SETTINGS_FILE" ]]; then
-        sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"|' "$SETTINGS_FILE" 2>/dev/null || true
-        sed -i 's|^DEFAULT_MTU=.*|DEFAULT_MTU=1420|' "$SETTINGS_FILE" 2>/dev/null || true
-    fi
+    DEFAULT_MTU="1420"
+    DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
+    write_settings_file
 
     local wg_units
     wg_units=$(timeout 5 systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -iE '(^wg-quick|wireguard|cbwireguard)' || true)
@@ -812,6 +1456,8 @@ cleanupOldWireguard() {
     done
 
     show_progress_bar 55 "Removing virtual WireGuard interfaces (${UNIQUE_IFACES[*]})..."
+    cleanup_custom_wg_chains "${UNIQUE_IFACES[@]}"
+
     for iface in "${UNIQUE_IFACES[@]}"; do
         timeout 5 systemctl stop "wg-quick@${iface}.service" >/dev/null 2>&1 || true
         timeout 5 systemctl disable "wg-quick@${iface}.service" >/dev/null 2>&1 || true
@@ -829,16 +1475,24 @@ cleanupOldWireguard() {
         safe_ipt_del iptables -D INPUT -i "$iface" -p udp --dport "$DNSMASQ_PORT" -j ACCEPT
         safe_ipt_del iptables -D INPUT -i "$iface" -p tcp --dport "$DNSMASQ_PORT" -j ACCEPT
         safe_ipt_del iptables -D INPUT -i "$iface" -p tcp --dport "$REDSOCKS_PORT" -j ACCEPT
+        safe_ipt_del iptables -t mangle -D PREROUTING -i "$iface" -j TTL --ttl-inc 1
+        safe_ipt_del iptables -t mangle -D FORWARD -i "$iface" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+        safe_ipt_del iptables -t mangle -D FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p udp --dport 53 -j REDIRECT --to-ports 53
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp --dport 53 -j REDIRECT --to-ports 53
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp --dport 53 -j REDIRECT --to-ports "$DNSMASQ_PORT"
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp -m set --match-set wg_payment_v4 dst -j RETURN
         safe_ipt_del iptables -t nat -D PREROUTING -i "$iface" -p tcp -m set --match-set wg_split_v4 dst -j REDIRECT --to-ports "$REDSOCKS_PORT"
-        safe_ipt_del ip6tables -D FORWARD -i "$iface" -j ACCEPT
-        safe_ipt_del ip6tables -D FORWARD -o "$iface" -j ACCEPT
-        safe_ipt_del ip6tables -D FORWARD -i "$iface" -j REJECT
-        safe_ipt_del ip6tables -D OUTPUT -o "$iface" -j REJECT
+        if command -v ip6tables &>/dev/null; then
+            safe_ipt_del ip6tables -D INPUT -i "$iface" -j DROP
+            safe_ipt_del ip6tables -D FORWARD -i "$iface" -j ACCEPT
+            safe_ipt_del ip6tables -D FORWARD -o "$iface" -j ACCEPT
+            safe_ipt_del ip6tables -D FORWARD -i "$iface" -j REJECT --reject-with icmp6-adm-prohibited
+            safe_ipt_del ip6tables -D FORWARD -o "$iface" -j REJECT --reject-with icmp6-adm-prohibited
+            safe_ipt_del ip6tables -D FORWARD -i "$iface" -j REJECT
+            safe_ipt_del ip6tables -D OUTPUT -o "$iface" -j REJECT
+        fi
     done
 
     show_progress_bar 75 "Cleaning old WireGuard UDP ports (sensitive ports protected)..."
@@ -850,8 +1504,10 @@ cleanupOldWireguard() {
         cleaned_ports_list+=("${port}/udp")
         safe_ipt_del iptables -D INPUT -p udp --dport "$port" -j ACCEPT
         safe_ipt_del iptables -D INPUT -p tcp --dport "$port" -j ACCEPT
-        safe_ipt_del ip6tables -D INPUT -p udp --dport "$port" -j ACCEPT
-        safe_ipt_del ip6tables -D INPUT -p tcp --dport "$port" -j ACCEPT
+        if command -v ip6tables &>/dev/null; then
+            safe_ipt_del ip6tables -D INPUT -p udp --dport "$port" -j ACCEPT
+            safe_ipt_del ip6tables -D INPUT -p tcp --dport "$port" -j ACCEPT
+        fi
 
         if command -v ufw &>/dev/null && timeout 3 ufw status 2>/dev/null | grep -q "Status: active"; then
             timeout 5 ufw delete allow "${port}/udp" >/dev/null 2>&1 || true
@@ -864,18 +1520,13 @@ cleanupOldWireguard() {
         fi
     done
 
-    show_progress_bar 88 "Flushing leftover PREROUTING, NAT, Mangle, and IPSet rules..."
+    show_progress_bar 88 "Cleaning WireGuard NAT, Mangle, and IPSet rules (host rules preserved)..."
     local wg_subnets=("10.18.0.0/24" "10.19.0.0/24" "10.8.0.0/24" "10.0.0.0/24" "10.66.66.0/24" "10.7.0.0/24" "10.10.0.0/24")
     local def_nic
-    def_nic=$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | head -n1 || echo "eth0")
+    def_nic=$(get_default_wan_nic)
 
-    if command -v ethtool &>/dev/null && [[ -n "$def_nic" ]]; then
-        ethtool -K "$def_nic" tx on rx on sg on tso on gso on gro on >/dev/null 2>&1 || true
-    fi
-
-    iptables -t mangle -F PREROUTING 2>/dev/null || true
-    iptables -t mangle -F FORWARD 2>/dev/null || true
-    iptables -t mangle -F POSTROUTING 2>/dev/null || true
+    safe_ipt_del iptables -t mangle -D POSTROUTING -o "$def_nic" -j TTL --ttl-set 64
+    safe_ipt_del iptables -t mangle -D POSTROUTING -j TTL --ttl-set 64
 
     for sub in "${wg_subnets[@]}"; do
         safe_ipt_del iptables -D FORWARD -s "$sub" -j ACCEPT
@@ -903,8 +1554,10 @@ cleanupOldWireguard() {
 
     show_progress_bar 96 "Purging old cached WireGuard scripts, client configs & sockets..."
     rm -f "${INSTALL_DIR}"/*.sh "${INSTALL_DIR}"/.*.sh "${INSTALL_DIR}"/*.conf "${INSTALL_DIR}"/*.conf.enc 2>/dev/null || true
-    rm -rf /etc/wireguard/clients /run/wireguard /var/run/wireguard /tmp/*wireguard* /tmp/*wg* /var/tmp/*wireguard* /var/tmp/*wg* 2>/dev/null || true
-    rm -f /var/cache/apt/archives/*wireguard* /etc/wireguard/*.conf /etc/wireguard/*.conf.enc /etc/wireguard/params /etc/wireguard/manager.env /etc/wireguard/.*.swp 2>/dev/null || true
+    rm -rf /etc/wireguard/clients /run/wireguard /var/run/wireguard 2>/dev/null || true
+    rm -f /tmp/.wg_last_client_pass /tmp/.wg_last_client_allowed_ips /tmp/.wg_split_summary /tmp/.wg_cleanup_done 2>/dev/null || true
+    rm -f "${RUNTIME_DIR}/last_client_pass" "${RUNTIME_DIR}/last_client_allowed_ips" "${RUNTIME_DIR}/split_summary" 2>/dev/null || true
+    rm -f /var/cache/apt/archives/*wireguard* /etc/wireguard/*.conf /etc/wireguard/*.conf.enc /etc/wireguard/params /etc/wireguard/manager.env /etc/wireguard/.*.swp /etc/wireguard/split_domains.txt /etc/wireguard/bypass_domains.txt 2>/dev/null || true
     rm -f /etc/sysctl.d/99-wireguard-speed-stealth.conf /etc/sysctl.d/99-wireguard-stealth.conf /etc/sysctl.d/99-wireguard-bbr.conf 2>/dev/null || true
     systemctl daemon-reload >/dev/null 2>&1 || true
 
@@ -917,7 +1570,7 @@ cleanupOldWireguard() {
         else
             echo -e "  ${GREEN}├─ Old Ports Freed:${NC}    None active"
         fi
-        echo -e "  ${GREEN}└─ Cache & AllowedIPs:${NC} Reset to simple AllowedIPs; sensitive ports (80, 443, 22, 1935) untouched."
+        echo -e "  ${GREEN}└─ Host Protection:${NC}    Non-WireGuard iptables & sensitive ports (80, 443, 22, 1935) untouched."
     fi
 }
 
@@ -926,7 +1579,7 @@ deep_remove_wireguard() {
     echo -e "${RED}${BOLD}   ⚠️  DEEP REMOVAL: WIREGUARD SERVER, CONFIGS, PORTS & FILES    ${NC}"
     echo -e "${RED}${BOLD}=================================================================${NC}"
     echo -en "${YELLOW}Are you sure you want to completely remove all WireGuard services, configs, and ports? [y/N]: ${NC}"
-    read -r CONFIRM_DEL
+    read -r CONFIRM_DEL || return 0
     if [[ ! "$CONFIRM_DEL" =~ ^[Yy]$ ]]; then
         echo -e "${PURPLE}Removal cancelled. Returning to main menu...${NC}"
         return 0
@@ -938,7 +1591,7 @@ deep_remove_wireguard() {
         rem_script="./remove_server.sh"
     elif [[ -f "${INSTALL_DIR}/remove_server.sh" ]]; then
         rem_script="${INSTALL_DIR}/remove_server.sh"
-    elif curl -sSfL --connect-timeout 4 --max-time 10 "${GIT_REPO}/remove_server.sh" -o "${INSTALL_DIR}/remove_server.sh" 2>/dev/null; then
+    elif safe_fetch_script "remove_server.sh" "${INSTALL_DIR}/remove_server.sh"; then
         rem_script="${INSTALL_DIR}/remove_server.sh"
     fi
 
@@ -964,14 +1617,15 @@ deep_remove_wireguard() {
             local bname
             bname=$(basename "$f")
             [[ "$bname" == "resolv.conf" || "$bname" == "sysctl.conf" || "$bname" == "host.conf" || "$bname" == "nsswitch.conf" ]] && continue
-            if grep -qE "(\[Interface\]|\[Peer\]|PrivateKey[[:space:]]*=|AllowedIPs[[:space:]]*=|wg-quick)" "$f" 2>/dev/null || [[ "$bname" == *.conf.enc ]]; then
+            if [[ "$bname" == *.conf.enc ]] || (grep -qE "^[[:space:]]*\[Interface\]" "$f" 2>/dev/null && grep -qE "PrivateKey[[:space:]]*=" "$f" 2>/dev/null); then
                 rm -f "$f" 2>/dev/null || true
                 removed_files_count=$((removed_files_count + 1))
             fi
-        done < <(find "$sdir" -maxdepth 3 -type f \( -name "*.conf" -o -name "*.conf.enc" -o -name "*.key" \) -print0 2>/dev/null || true)
+        done < <(find "$sdir" -maxdepth 3 -type f \( -name "*.conf" -o -name "*.conf.enc" \) -print0 2>/dev/null || true)
     done
 
     show_progress_bar 85 "Removing WireGuard sysctl, dnsmasq, and systemd drop-in files..."
+    rm -f "$ENGINE_SERVICE_FILE" "${DNSMASQ_DROPIN_DIR}/10-wg-stability.conf" 2>/dev/null || true
     local sys_dirs=("/etc/sysctl.d" "/etc/dnsmasq.d" "/etc/systemd/system" "/etc/cron.d" "/etc/cron.daily" "/etc/cron.hourly")
     for sysd in "${sys_dirs[@]}"; do
         [[ ! -d "$sysd" ]] && continue
@@ -983,8 +1637,8 @@ deep_remove_wireguard() {
         done < <(find "$sysd" -maxdepth 2 \( -type f -o -type l \) -print0 2>/dev/null || true)
     done
 
-    show_progress_bar 95 "Purging WireGuard directories, backups, and saving clean firewall state..."
-    rm -rf /etc/wireguard /opt/cbwireguard "$INSTALL_DIR" /root/wireguard_backup* /home/*/easy_wireguard /var/cache/apt/archives/*wireguard* 2>/dev/null || true
+    show_progress_bar 95 "Purging WireGuard directories, runtime state, and saving clean firewall state..."
+    rm -rf /etc/wireguard /opt/cbwireguard "$INSTALL_DIR" "$RUNTIME_DIR" /root/wireguard_backup* /home/*/easy_wireguard /var/cache/apt/archives/*wireguard* 2>/dev/null || true
 
     if command -v dnsmasq &>/dev/null && systemctl is-active --quiet dnsmasq 2>/dev/null; then
         timeout 5 systemctl restart dnsmasq >/dev/null 2>&1 || true
@@ -1002,18 +1656,16 @@ deep_remove_wireguard() {
 }
 
 # ------------------------------------------------------------------------------
-# 5. Post-Install Config Display (Enforces Simple AllowedIPs on All Configs)
+# 5. Post-Client Silent Finalizer (Strictly Zero Prompts / NEVER Re-Runs add_client)
 # ------------------------------------------------------------------------------
-display_post_install_configs() {
-    local target_simple_ips="0.0.0.0/0"
-    if [[ -f /tmp/.wg_last_client_allowed_ips ]]; then
-        target_simple_ips=$(cat /tmp/.wg_last_client_allowed_ips 2>/dev/null || echo "0.0.0.0/0")
+finalize_client_configs_silent() {
+    local target_simple_ips="0.0.0.0/1, 128.0.0.0/1"
+    if [[ -f "${RUNTIME_DIR}/last_client_allowed_ips" ]]; then
+        target_simple_ips=$(cat "${RUNTIME_DIR}/last_client_allowed_ips" 2>/dev/null || echo "0.0.0.0/1, 128.0.0.0/1")
     elif [[ -n "${DEFAULT_ALLOWED_IPS:-}" && ${#DEFAULT_ALLOWED_IPS} -lt 40 ]]; then
         target_simple_ips="$DEFAULT_ALLOWED_IPS"
     fi
 
-    local found_plain=()
-    local found_enc=()
     local search_paths=("/etc/wireguard/clients" "$INSTALL_DIR" "/root" "/etc/wireguard")
     if [[ -n "${SUDO_USER:-}" && -d "/home/${SUDO_USER}" ]]; then
         search_paths+=("/home/${SUDO_USER}")
@@ -1026,105 +1678,110 @@ display_post_install_configs() {
             base=$(basename "$cfg")
             [[ "$base" == "wg0.conf" || "$base" == "wg1.conf" || "$base" == "settings.conf" || "$base" == "resolv.conf" || "$base" == "sysctl.conf" ]] && continue
             if grep -q "\[Interface\]" "$cfg" 2>/dev/null && grep -q "Endpoint" "$cfg" 2>/dev/null; then
-                # Sanitize AllowedIPs if it contains a fragmented CIDR list
-                sed -i "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g" "$cfg" 2>/dev/null || true
-                found_plain+=("$cfg")
-            fi
-        done < <(find "$spath" -maxdepth 2 -type f -name "*.conf" -print0 2>/dev/null || true)
-
-        while IFS= read -r -d '' ecfg; do
-            found_enc+=("$ecfg")
-        done < <(find "$spath" -maxdepth 2 -type f -name "*.conf.enc" -print0 2>/dev/null || true)
-    done
-
-    local unique_plain=()
-    local seen_names="|"
-    for c in "${found_plain[@]}"; do
-        local bname
-        bname=$(basename "$c")
-        if [[ "$seen_names" != *"|${bname}|"* ]]; then
-            seen_names+="${bname}|"
-            unique_plain+=("$c")
-        fi
-    done
-
-    local unique_enc=()
-    local seen_enc="|"
-    for ec in "${found_enc[@]}"; do
-        local ebname
-        ebname=$(basename "$ec")
-        if [[ "$seen_enc" != *"|${ebname}|"* ]]; then
-            seen_enc+="${ebname}|"
-            unique_enc+=("$ec")
-        fi
-    done
-
-    if [[ ${#unique_plain[@]} -eq 0 && ${#unique_enc[@]} -eq 0 ]]; then
-        echo -e "\n${CYAN}[*] Generating initial client configuration...${NC}"
-        fetch_and_run "add_client.sh"
-        return 0
-    fi
-
-    for cfg_file in "${unique_plain[@]}"; do
-        local cname
-        cname=$(basename "$cfg_file")
-        echo -e "\n${PURPLE}=================================================================${NC}"
-        echo -e "${GREEN}${BOLD}📋 COPY & PASTE WIREGUARD CLIENT CONFIGURATION (${cname}):${NC}"
-        echo -e "${YELLOW}Path: ${cfg_file}${NC}"
-        echo -e "${PURPLE}-----------------------------------------------------------------${NC}"
-        cat "$cfg_file"
-        echo -e "${PURPLE}-----------------------------------------------------------------${NC}\n"
-
-        if command -v qrencode &>/dev/null; then
-            echo -e "${CYAN}${BOLD}📱 SCAN QR CODE FOR MOBILE / TABLET CLIENT (${cname}):${NC}\n"
-            qrencode -t ansiutf8 < "$cfg_file" || true
-            echo ""
-        fi
-    done
-
-    if [[ ${#unique_plain[@]} -eq 0 && ${#unique_enc[@]} -gt 0 ]]; then
-        for enc_file in "${unique_enc[@]}"; do
-            local ecname
-            ecname=$(basename "$enc_file" .enc)
-            local dec_pass=""
-            if [[ -f /tmp/.wg_last_client_pass ]]; then
-                dec_pass=$(cat /tmp/.wg_last_client_pass 2>/dev/null || true)
-            fi
-            if [[ -z "$dec_pass" ]]; then
-                echo -e "\n${CYAN}🔒 Encrypted client configuration detected: ${BOLD}${ecname}${NC}"
-                read -s -rp "Enter decryption password for ${ecname} to display config & QR (or press Enter to skip): " dec_pass
-                echo ""
-            fi
-            if [[ -n "$dec_pass" ]]; then
-                local dec_text=""
-                if dec_text=$(decrypt_conf_file "$enc_file" "$dec_pass"); then
-                    # Ensure encrypted config also has simple AllowedIPs (never a 65-CIDR list)
-                    if echo "$dec_text" | grep -q "0.0.0.0/2"; then
-                        dec_text=$(echo "$dec_text" | sed "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g")
-                        encrypt_conf_file "$dec_text" "$enc_file" "$dec_pass"
-                    fi
-                    echo -e "\n${PURPLE}=================================================================${NC}"
-                    echo -e "${GREEN}${BOLD}📋 COPY & PASTE WIREGUARD CLIENT CONFIGURATION (${ecname}):${NC}"
-                    echo -e "${PURPLE}-----------------------------------------------------------------${NC}"
-                    echo "$dec_text"
-                    echo -e "${PURPLE}-----------------------------------------------------------------${NC}\n"
-                    if command -v qrencode &>/dev/null; then
-                        echo -e "${CYAN}${BOLD}📱 SCAN QR CODE FOR MOBILE / TABLET CLIENT (${ecname}):${NC}\n"
-                        echo "$dec_text" | qrencode -t ansiutf8 || true
-                        echo ""
-                    fi
-                else
-                    echo -e "${RED}[!] Incorrect password for ${ecname}.${NC}"
+                chmod 600 "$cfg" 2>/dev/null || true
+                if grep -q "0.0.0.0/2" "$cfg" 2>/dev/null; then
+                    sed -i "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g" "$cfg" 2>/dev/null || true
                 fi
             fi
-        done
-    fi
-    rm -f /tmp/.wg_last_client_pass 2>/dev/null || true
+        done < <(find "$spath" -maxdepth 3 -type f -name "*.conf" -print0 2>/dev/null || true)
+
+        while IFS= read -r -d '' ecfg; do
+            chmod 600 "$ecfg" 2>/dev/null || true
+        done < <(find "$spath" -maxdepth 3 -type f -name "*.conf.enc" -print0 2>/dev/null || true)
+    done
+
+    rm -f "${RUNTIME_DIR}/last_client_pass" /tmp/.wg_last_client_pass 2>/dev/null || true
 }
 
 # ------------------------------------------------------------------------------
-# 6. Companion Scripts Sync, Double Password Confirmation & Travel/Home Mode
+# 6. Companion Scripts Sync & Patcher (Fixed Substitution + RAM Secret Storage)
 # ------------------------------------------------------------------------------
+patch_companion_script() {
+    local target_sub="$1"
+    local script_name="$2"
+    [[ ! -f "$target_sub" ]] && return 0
+
+    strip_clear_from_script "$target_sub"
+    chmod 700 "$target_sub"
+
+    if command -v python3 &>/dev/null; then
+        python3 - "$target_sub" "$script_name" "$RUNTIME_DIR" << 'PY_CLIENT_PATCH_EOF'
+import sys, re
+
+sub_path = sys.argv[1]
+script_name = sys.argv[2]
+runtime_dir = sys.argv[3]
+
+with open(sub_path, 'r', encoding='utf-8', errors='replace') as f:
+    code = f.read()
+
+target_pattern = r'(read\s+-(?:s\s+)?rp\s+["\'][^"\']*password[^"\']*["\']\s+([a-zA-Z_][a-zA-Z0-9_]*))'
+match = re.search(target_pattern, code, re.IGNORECASE)
+
+if match and 'confirm' not in code.lower():
+    original_line = match.group(1)
+    var_name = match.group(2)
+
+    confirm_block = '''
+# --- Enforced Password Double Confirmation & Travel/Home LAN Mode ---
+while true; do
+    __ORIG_LINE__
+    echo ""
+    if [[ ${#__VAR__} -lt 4 ]]; then
+        echo -e "\\033[0;31m[!] Password must be at least 4 characters long.\\033[0m"
+        continue
+    fi
+    read -s -rp "Confirm encryption password: " __VAR___confirm
+    echo ""
+    if [[ "${__VAR__}" != "${__VAR___confirm}" ]]; then
+        echo -e "\\033[0;31m[!] Passwords do not match. Please try again.\\033[0m"
+        continue
+    fi
+    echo -e "\\033[0;32m[✔] Password confirmed successfully.\\033[0m"
+    mkdir -p "__RUNTIME_DIR__" && chmod 700 "__RUNTIME_DIR__"
+    printf '%s' "${__VAR__}" > "__RUNTIME_DIR__/last_client_pass"
+    chmod 600 "__RUNTIME_DIR__/last_client_pass" 2>/dev/null || true
+    break
+done
+
+if [[ "__SCRIPT_NAME__" == "add_client.sh" || "__SCRIPT_NAME__" == "setup_server.sh" ]]; then
+    echo -e "\\n\\033[0;36m\\033[1mSelect Local Network (LAN) Traffic Mode for this Client:\\033[0m"
+    echo -e "   1) \\033[0;32mTravel Mode (LAN Blocking Enabled)\\033[0m  - Simple AllowedIPs = 0.0.0.0/0 (Blocks public Wi-Fi/hotel LAN)"
+    echo -e "   2) \\033[0;32mHome Mode (LAN Blocking Disabled)\\033[0m   - Simple AllowedIPs = 0.0.0.0/1, 128.0.0.0/1 (Allows home LAN)"
+    read -rp "Select mode [1-2, default 1 (Travel Mode - LAN Blocking Enabled)]: " TRAVEL_LAN_OPT
+    TRAVEL_LAN_OPT=${TRAVEL_LAN_OPT:-1}
+    mkdir -p "__RUNTIME_DIR__" && chmod 700 "__RUNTIME_DIR__"
+    if [[ "$TRAVEL_LAN_OPT" == "2" ]]; then
+        DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
+        ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
+        printf '%s\\n' "0.0.0.0/1, 128.0.0.0/1" > "__RUNTIME_DIR__/last_client_allowed_ips"
+        sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"|' /root/easy_wireguard/settings.conf 2>/dev/null || true
+        echo -e "\\033[0;32m[✔] Home Mode selected (AllowedIPs = 0.0.0.0/1, 128.0.0.0/1).\\033[0m\\n"
+    else
+        DEFAULT_ALLOWED_IPS="0.0.0.0/0"
+        ALLOWED_IPS="0.0.0.0/0"
+        printf '%s\\n' "0.0.0.0/0" > "__RUNTIME_DIR__/last_client_allowed_ips"
+        sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/0"|' /root/easy_wireguard/settings.conf 2>/dev/null || true
+        echo -e "\\033[0;32m[✔] Travel Mode selected (AllowedIPs = 0.0.0.0/0).\\033[0m\\n"
+    fi
+fi
+# --------------------------------------------------------------------
+'''
+    confirm_block = (
+        confirm_block
+        .replace('__ORIG_LINE__', original_line)
+        .replace('__VAR__', var_name)
+        .replace('__RUNTIME_DIR__', runtime_dir)
+        .replace('__SCRIPT_NAME__', script_name)
+    )
+    code = code.replace(original_line, confirm_block, 1)
+
+with open(sub_path, 'w', encoding='utf-8') as f:
+    f.write(code)
+PY_CLIENT_PATCH_EOF
+    fi
+}
+
 prefetch_companion_scripts() {
     local scripts=("setup_server.sh" "add_client.sh" "user_manager.sh" "backup_manager.sh" "domain_bypass.sh" "remove_server.sh")
     local total=${#scripts[@]}
@@ -1145,114 +1802,37 @@ EOF
         local pct=$(( (count * 100) / total ))
         show_progress_bar "$pct" "Syncing ${s} (${count}/${total})..."
 
+        local target_sub="${INSTALL_DIR}/${s}"
         if [[ -f "./${s}" ]]; then
-            cp -f "./${s}" "${INSTALL_DIR}/${s}"
+            cp -f "./${s}" "$target_sub"
         else
-            curl -sSfL --connect-timeout 5 --max-time 15 "${GIT_REPO}/${s}" -o "${INSTALL_DIR}/${s}" 2>/dev/null || true
+            safe_fetch_script "$s" "$target_sub" || true
         fi
 
-        local target_sub="${INSTALL_DIR}/${s}"
         if [[ -f "$target_sub" ]]; then
-            strip_clear_from_script "$target_sub"
-            chmod 700 "$target_sub"
-
-            if command -v python3 &>/dev/null; then
-                python3 - "$target_sub" "$s" << 'PY_CLIENT_PATCH_EOF'
-import sys, re
-
-sub_path = sys.argv[1]
-script_name = sys.argv[2]
-with open(sub_path, 'r', encoding='utf-8', errors='replace') as f:
-    code = f.read()
-
-# 1. Enforce password double confirmation AND immediately prompt for Travel Mode vs Home Mode
-#    Placing Travel Mode / Home Mode right inside the password confirmation block guarantees
-#    it runs right before the client config is generated and sets simple AllowedIPs!
-target_pattern = r'(read\s+-(?:s\s+)?rp\s+["\'][^"\']*password[^"\']*["\']\s+([a-zA-Z_][a-zA-Z0-9_]*))'
-match = re.search(target_pattern, code, re.IGNORECASE)
-
-if match and 'confirm' not in code.lower():
-    original_line = match.group(1)
-    var_name = match.group(2)
-    
-    confirm_block = f'''
-# --- Enforced Password Double Confirmation & Travel/Home LAN Mode ---
-while true; do
-    {original_line}
-    echo ""
-    if [[ ${{# {var_name} }} -lt 4 ]]; then
-        echo -e "\\033[0;31m[!] Password must be at least 4 characters long.\\033[0m"
-        continue
-    fi
-    read -s -rp "Confirm encryption password: " {var_name}_confirm
-    echo ""
-    if [[ "${{ {var_name} }}" != "${{ {var_name}_confirm }}" ]]; then
-        echo -e "\\033[0;31m[!] Passwords do not match. Please try again.\\033[0m"
-        continue
-    fi
-    echo -e "\\033[0;32m[✔] Password confirmed successfully.\\033[0m"
-    echo -n "${{ {var_name} }}" > /tmp/.wg_last_client_pass
-    chmod 600 /tmp/.wg_last_client_pass 2>/dev/null || true
-    break
-done
-
-if [[ "{script_name}" == "add_client.sh" || "{script_name}" == "setup_server.sh" ]]; then
-    echo -e "\\n\\033[0;36m\\033[1mSelect Local Network (LAN) Traffic Mode for this Client:\\033[0m"
-    echo -e "   1) \\033[0;32mTravel Mode (LAN Blocking Enabled)\\033[0m  - Simple AllowedIPs = 0.0.0.0/0 (Blocks public Wi-Fi/hotel LAN)"
-    echo -e "   2) \\033[0;32mHome Mode (LAN Blocking Disabled)\\033[0m   - Simple AllowedIPs = 0.0.0.0/1, 128.0.0.0/1 (Allows home LAN)"
-    read -rp "Select mode [1-2, default 1 (Travel Mode - LAN Blocking Enabled)]: " TRAVEL_LAN_OPT
-    TRAVEL_LAN_OPT=${{TRAVEL_LAN_OPT:-1}}
-    if [[ "$TRAVEL_LAN_OPT" == "2" ]]; then
-        DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
-        ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
-        echo "0.0.0.0/1, 128.0.0.0/1" > /tmp/.wg_last_client_allowed_ips
-        sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"|' /root/easy_wireguard/settings.conf 2>/dev/null || true
-        echo -e "\\033[0;32m[✔] Home Mode selected (AllowedIPs = 0.0.0.0/1, 128.0.0.0/1).\\033[0m\\n"
-    else
-        DEFAULT_ALLOWED_IPS="0.0.0.0/0"
-        ALLOWED_IPS="0.0.0.0/0"
-        echo "0.0.0.0/0" > /tmp/.wg_last_client_allowed_ips
-        sed -i 's|^DEFAULT_ALLOWED_IPS=.*|DEFAULT_ALLOWED_IPS="0.0.0.0/0"|' /root/easy_wireguard/settings.conf 2>/dev/null || true
-        echo -e "\\033[0;32m[✔] Travel Mode selected (AllowedIPs = 0.0.0.0/0).\\033[0m\\n"
-    fi
-fi
-# --------------------------------------------------------------------
-'''
-    code = code.replace(original_line, confirm_block, 1)
-
-if 'qrencode' in code and 'COPY & PASTE WIREGUARD CLIENT CONFIGURATION' not in code:
-    code = re.sub(
-        r'(qrencode\s+-t\s+ansiutf8\s*<\s*["\']?(\$[A-Za-z0-9_{}]+)["\']?)',
-        r'echo -e "\n\\033[0;32m📋 COPY & PASTE WIREGUARD CLIENT CONFIGURATION:\\033[0m\n----------------------------------------"; cat "\2"; echo -e "----------------------------------------\n"; \1',
-        code
-    )
-
-with open(sub_path, 'w', encoding='utf-8') as f:
-    f.write(code)
-PY_CLIENT_PATCH_EOF
-            fi
+            patch_companion_script "$target_sub" "$s"
         fi
     done
 }
 
 # ------------------------------------------------------------------------------
-# 7. Safe Setup Server Patcher (Port, DNS, Server-Side Split Setup Prompt)
+# 7. Safe Setup Server Patcher (Port + DNS Only; setup_server.sh Handles Split
+#    Tunneling & Single Client Creation ONCE With Zero Duplicate Prompts)
 # ------------------------------------------------------------------------------
 run_setup_server() {
-    rm -f /tmp/.wg_cleanup_done
+    rm -f "${RUNTIME_DIR}/cleanup_done" /tmp/.wg_cleanup_done
     cleanupOldWireguard "preinstall"
     prefetch_companion_scripts
 
     local target_script="${INSTALL_DIR}/setup_server.sh"
     if [[ ! -f "$target_script" ]]; then
         echo -e "\n${GREEN}Fetching latest version of setup_server.sh...${NC}"
-        if ! curl -sSfL --connect-timeout 5 --max-time 15 "${GIT_REPO}/setup_server.sh" -o "$target_script"; then
+        if ! safe_fetch_script "setup_server.sh" "$target_script"; then
             echo -e "${RED}Error: Failed to pull setup_server.sh from ${GIT_REPO}.${NC}"
             return 1
         fi
+        patch_companion_script "$target_script" "setup_server.sh"
     fi
-    strip_clear_from_script "$target_script"
-    chmod 700 "$target_script"
 
     local port_selector_file="${INSTALL_DIR}/.port_selector.sh"
     cat << 'PORT_EOF' > "$port_selector_file"
@@ -1351,7 +1931,6 @@ select_safe_wg_port() {
     WG_PORT="$SELECTED_WG_PORT"
 
     select_safe_dns_resolver
-    select_setup_split_domains
 }
 
 select_safe_dns_resolver() {
@@ -1378,9 +1957,15 @@ select_safe_dns_resolver() {
         7) CLIENT_DNS="76.76.2.0, 76.76.10.0" ;;
         8) CLIENT_DNS="208.67.222.222, 208.67.220.220" ;;
         9)
-            read -rp "Enter Primary DNS: " -e -i "1.1.1.1" C_DNS1
-            read -rp "Enter Secondary DNS: " -e -i "8.8.8.8" C_DNS2
-            CLIENT_DNS="${C_DNS1}, ${C_DNS2}"
+            while true; do
+                read -rp "Enter Primary IPv4 DNS: " -e -i "1.1.1.1" C_DNS1
+                read -rp "Enter Secondary IPv4 DNS: " -e -i "8.8.8.8" C_DNS2
+                if [[ "$C_DNS1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$C_DNS2" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                    CLIENT_DNS="${C_DNS1}, ${C_DNS2}"
+                    break
+                fi
+                echo -e "\033[0;31m[!] Please enter valid IPv4 addresses.\033[0m"
+            done
             ;;
         1|*) CLIENT_DNS="1.1.1.1, 8.8.8.8" ;;
     esac
@@ -1396,71 +1981,6 @@ select_safe_dns_resolver() {
         else
             echo "DEFAULT_DNS=\"${CLIENT_DNS}\"" >> "/root/easy_wireguard/settings.conf"
         fi
-    fi
-}
-
-select_setup_split_domains() {
-    echo -e "\033[0;36m\033[1mServer-Side Split Tunneling (Keeps Client AllowedIPs Simple!):\033[0m"
-    echo -e "   • Payment & Shopping sites (PayPal, Stripe, 3D-Secure, Amazon, Banks) are auto-protected."
-    echo -e "   • Choose preset services or enter extra domains (e.g. A, B, C or custom domain):"
-    echo -e "     [A] YouTube     [B] Twitch      [C] Discord       [D] Netflix"
-    echo -e "     [E] Hulu        [F] Disney+     [G] Prime Video   [H] Max / HBO"
-    echo -e "     [I] LinkedIn    [J] Instagram   [K] Spotify       [L] TikTok"
-    echo -e "   (You can type multiple letters like 'abc' or comma-separated, plus any custom domain)"
-    read -rp "Selection / domains [e.g. 'abc' or 'netflix.com', or press Enter to skip]: " SETUP_SPLIT_DOMS
-    if [[ -n "${SETUP_SPLIT_DOMS:-}" ]]; then
-        mkdir -p /root/easy_wireguard
-        touch /root/easy_wireguard/bypass_domains.txt
-
-        local raw_input="$SETUP_SPLIT_DOMS"
-        local letter_chars=""
-        local custom_tokens=()
-
-        # Parse tokens
-        for tok in ${raw_input//,/ }; do
-            local tok_clean
-            tok_clean=$(echo "$tok" | tr -d ' \t\r\n')
-            if [[ "$tok_clean" =~ ^[a-lA-L]+$ ]]; then
-                letter_chars+="$tok_clean"
-            elif [[ "$tok_clean" == *.* ]]; then
-                custom_tokens+=("$tok_clean")
-            fi
-        done
-
-        local queued_domains=()
-        letter_chars=$(echo "$letter_chars" | tr '[:upper:]' '[:lower:]')
-        local i=0
-        for (( i=0; i<${#letter_chars}; i++ )); do
-            local ch="${letter_chars:$i:1}"
-            case "$ch" in
-                a) queued_domains+=("youtube.com") ;;
-                b) queued_domains+=("twitch.tv") ;;
-                c) queued_domains+=("discord.com") ;;
-                d) queued_domains+=("netflix.com") ;;
-                e) queued_domains+=("hulu.com") ;;
-                f) queued_domains+=("disneyplus.com") ;;
-                g) queued_domains+=("primevideo.com") ;;
-                h) queued_domains+=("max.com") ;;
-                i) queued_domains+=("linkedin.com") ;;
-                j) queued_domains+=("instagram.com") ;;
-                k) queued_domains+=("spotify.com") ;;
-                l) queued_domains+=("tiktok.com") ;;
-            esac
-        done
-
-        for cdom in "${custom_tokens[@]}"; do
-            local clean_d
-            clean_d=$(echo "$cdom" | sed -e 's|^https*://||' -e 's|/.*$||' | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
-            [[ -n "$clean_d" ]] && queued_domains+=("$clean_d")
-        done
-
-        for qd in "${queued_domains[@]}"; do
-            if ! grep -q -i "^${qd}$" /root/easy_wireguard/bypass_domains.txt 2>/dev/null; then
-                echo "$qd" >> /root/easy_wireguard/bypass_domains.txt
-                echo -e "\033[0;32m[✔] Queued '${qd}' for Server-Side Split Tunneling (Client AllowedIPs remains simple).\033[0m"
-            fi
-        done
-        echo ""
     fi
 }
 PORT_EOF
@@ -1484,15 +2004,16 @@ content = re.sub(
     content
 )
 
-# Replace hardcoded --ttl-set 64 in setup_server.sh with Zero-Hop --ttl-inc 1
+# Replace hardcoded --ttl-set 64 with Zero-Hop --ttl-inc 1 AND guard with || true
+# so kernels without xt_HL/ipt_TTL NEVER abort wg-quick up wg0!
 content = re.sub(
-    r'-A\s+POSTROUTING\s+-o\s+\S+\s+-j\s+TTL\s+--ttl-set\s+64',
-    '-I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1',
+    r'-A\s+POSTROUTING\s+-o\s+\S+\s+-j\s+TTL\s+--ttl-set\s+64(?:\s*\|\|\s*true)?',
+    '-I PREROUTING 1 -i wg0 -j TTL --ttl-inc 1 || true',
     content
 )
 content = re.sub(
-    r'-D\s+POSTROUTING\s+-o\s+\S+\s+-j\s+TTL\s+--ttl-set\s+64',
-    '-D PREROUTING -i wg0 -j TTL --ttl-inc 1',
+    r'-D\s+POSTROUTING\s+-o\s+\S+\s+-j\s+TTL\s+--ttl-set\s+64(?:\s*\|\|\s*true)?',
+    '-D PREROUTING -i wg0 -j TTL --ttl-inc 1 || true',
     content
 )
 
@@ -1596,13 +2117,16 @@ PY_EOF
     fi
 
     rm -f "$port_selector_file"
-    WG_SKIP_CLEANUP=1 "$target_script"
+    if ! WG_SKIP_CLEANUP=1 "$target_script"; then
+        echo -e "${RED}[!] setup_server.sh exited with an error. Check output above.${NC}"
+        return 1
+    fi
 
-    # Activate Server-Side Split Tunneling & Payment Optimization Engine automatically
+    load_settings_safely
+    merge_setup_split_domains
     apply_server_side_split_and_payment_engine
-    echo -e "\n${CYAN}[*] Server setup complete. Launching client generator (add_client.sh)...${NC}"
-    fetch_and_run "add_client.sh"
-    display_post_install_configs
+    finalize_client_configs_silent
+    echo -e "\n${GREEN}${BOLD}[✔] Server setup and initial client complete! Returning to Main Menu...${NC}"
 }
 
 # ------------------------------------------------------------------------------
@@ -1631,24 +2155,25 @@ domain_split_tunnel_menu() {
         echo -e "${PURPLE}│${NC} [b] Back to Main Menu                                        ${PURPLE}│${NC}"
         echo -e "${PURPLE}└──────────────────────────────────────────────────────────────┘${NC}"
         echo -en "${GREEN}Select option: ${NC}"
-        read -r SPLIT_OPT
+        read -r SPLIT_OPT || break
 
         case "$SPLIT_OPT" in
             1)
                 echo -en "${GREEN}Enter domain(s) to split-tunnel on server (comma or space separated): ${NC}"
-                read -r INPUT_DOMS
+                read -r INPUT_DOMS || continue
                 local added=0
                 for raw_d in ${INPUT_DOMS//,/ }; do
-                    local clean_d
-                    clean_d=$(echo "$raw_d" | sed -e 's|^https*://||' -e 's|/.*$||' | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
-                    if [[ -n "$clean_d" && "$clean_d" == *.* ]]; then
-                        if ! grep -q -i "^${clean_d}$" "$BYPASS_DOMAINS_FILE" 2>/dev/null; then
+                    local clean_d=""
+                    if clean_d=$(sanitize_domain "$raw_d"); then
+                        if ! grep -q -i -F -x "$clean_d" "$BYPASS_DOMAINS_FILE" 2>/dev/null; then
                             echo "$clean_d" >> "$BYPASS_DOMAINS_FILE"
                             echo -e "${GREEN}[✔] Added: ${clean_d}${NC}"
                             added=$((added + 1))
                         else
                             echo -e "${YELLOW}[!] ${clean_d} is already in the list.${NC}"
                         fi
+                    else
+                        echo -e "${RED}[!] Skipped invalid domain: ${raw_d}${NC}"
                     fi
                 done
                 if [[ $added -gt 0 ]]; then
@@ -1662,12 +2187,13 @@ domain_split_tunnel_menu() {
                     echo -e "\n${CYAN}Configured Custom Split Domains:${NC}"
                     awk '!/^(#|[[:space:]]*$)/ {printf "  %2d) %s\n", ++i, $0}' "$BYPASS_DOMAINS_FILE"
                     echo -en "${GREEN}Enter number to remove [1-${dom_count}]: ${NC}"
-                    read -r DEL_IDX
+                    read -r DEL_IDX || continue
                     if [[ "$DEL_IDX" =~ ^[0-9]+$ ]] && [[ "$DEL_IDX" -ge 1 && "$DEL_IDX" -le "$dom_count" ]]; then
                         local target_d
                         target_d=$(awk '!/^(#|[[:space:]]*$)/ {if (++i == idx) print $0}' idx="$DEL_IDX" "$BYPASS_DOMAINS_FILE")
                         grep -v -F -x "$target_d" "$BYPASS_DOMAINS_FILE" > "${BYPASS_DOMAINS_FILE}.tmp" || true
-                        mv "${BYPASS_DOMAINS_FILE}.tmp" "$BYPASS_DOMAINS_FILE"
+                        mv -f "${BYPASS_DOMAINS_FILE}.tmp" "$BYPASS_DOMAINS_FILE"
+                        chmod 600 "$BYPASS_DOMAINS_FILE" 2>/dev/null || true
                         echo -e "${GREEN}[✔] Removed '${target_d}'.${NC}"
                         apply_server_side_split_and_payment_engine
                     else
@@ -1696,7 +2222,7 @@ domain_split_tunnel_menu() {
                 echo "    [N] AI Services               (ChatGPT, OpenAI, Claude, Gemini, Perplexity)"
                 echo "    [ALL] Select all streaming & streamer tools above"
                 echo -en "${GREEN}Enter selection [e.g. 'abc' or 'A C G']: ${NC}"
-                read -r PRESET_CHOICE
+                read -r PRESET_CHOICE || continue
 
                 local preset_input
                 preset_input=$(echo "$PRESET_CHOICE" | tr -d ' ,;/\t\r\n' | tr '[:lower:]' '[:upper:]')
@@ -1730,7 +2256,7 @@ domain_split_tunnel_menu() {
                 if [[ ${#preset_list[@]} -gt 0 ]]; then
                     local added_preset=0
                     for pd in "${preset_list[@]}"; do
-                        if ! grep -q -i "^${pd}$" "$BYPASS_DOMAINS_FILE" 2>/dev/null; then
+                        if ! grep -q -i -F -x "$pd" "$BYPASS_DOMAINS_FILE" 2>/dev/null; then
                             echo "$pd" >> "$BYPASS_DOMAINS_FILE"
                             added_preset=$((added_preset + 1))
                         fi
@@ -1742,9 +2268,10 @@ domain_split_tunnel_menu() {
                 fi
                 ;;
             4)
-                echo -e "\n${CYAN}--- Server-Side Split Tunnel & Payment Engine Status ---${NC}"
+                get_wg0_ip_and_subnet
+                echo -e "\n${CYAN}--- Server-Side Split Tunnel & Privacy Engine Status ---${NC}"
                 if [[ "$dom_count" -eq 0 ]]; then
-                    echo -e "  ${YELLOW}Custom Domains:${NC} None added yet (Built-in Payment Shield is active)"
+                    echo -e "  ${YELLOW}Custom Domains:${NC} None added (100% of traffic exits via VPS IP + Built-in Payment Shield)"
                 else
                     echo -e "  ${BOLD}Configured Custom Domains:${NC}"
                     awk '!/^(#|[[:space:]]*$)/ {printf "    %2d) %s\n", ++i, $0}' "$BYPASS_DOMAINS_FILE"
@@ -1756,16 +2283,22 @@ domain_split_tunnel_menu() {
                     echo -e "  ${GREEN}Payment IPSet (wg_payment_v4):${NC} ${pay_cnt:-0} active subnet(s)"
                     echo -e "  ${GREEN}Split IPSet   (wg_split_v4):${NC}   ${split_cnt:-0} active subnet(s)"
                 fi
+                if verify_dnsmasq_live_on_wg0 "$WG0_IP"; then
+                    echo -e "  ${GREEN}VPS DNS Engine:${NC}                VERIFIED on ${WG0_IP}:${DNSMASQ_PORT} (IPv6-Filtered, DoH/Relay Locked)"
+                else
+                    echo -e "  ${YELLOW}VPS DNS Engine:${NC}                Direct passthrough (Run Option [5] to enable/verify)"
+                fi
                 echo -en "\n${GREEN}Press Enter to continue...${NC}"
-                read -r
+                read -r || true
                 ;;
             5)
                 apply_server_side_split_and_payment_engine
                 ;;
             6)
-                > "$BYPASS_DOMAINS_FILE"
+                : > "$BYPASS_DOMAINS_FILE"
+                chmod 600 "$BYPASS_DOMAINS_FILE" 2>/dev/null || true
                 apply_server_side_split_and_payment_engine
-                echo -e "${GREEN}[✔] Cleared custom split domains. Built-in Payment & Shopping Shield remains active.${NC}"
+                echo -e "${GREEN}[✔] Cleared custom split domains. 100% of traffic locked to VPS IP + Payment Shield.${NC}"
                 ;;
             b|B)
                 break
@@ -1778,41 +2311,33 @@ domain_split_tunnel_menu() {
 }
 
 # ------------------------------------------------------------------------------
-# 9. Modular Sub-script Fetcher & Settings Management
+# 9. Modular Sub-script Fetcher & Validated Settings Management
 # ------------------------------------------------------------------------------
 fetch_and_run() {
     local script_name="$1"
-    local script_path="./${script_name}"
+    local local_path="./${script_name}"
+    local target_path="${INSTALL_DIR}/${script_name}"
 
-    if [[ -f "$script_path" ]]; then
+    if [[ -f "$local_path" ]]; then
         echo -e "\n${GREEN}Running local version of ${script_name}...${NC}"
-        strip_clear_from_script "$script_path"
-        chmod +x "$script_path"
-        cp -f "$script_path" "${INSTALL_DIR}/${script_name}" 2>/dev/null || true
-        chmod 700 "${INSTALL_DIR}/${script_name}" 2>/dev/null || true
-        "$script_path"
+        cp -f "$local_path" "$target_path"
+        patch_companion_script "$target_path" "$script_name"
+        "$target_path" || {
+            echo -e "${YELLOW}[!] ${script_name} returned a non-zero status.${NC}"
+            return 1
+        }
     else
-        script_path="${INSTALL_DIR}/${script_name}"
         echo -e "\n${GREEN}Fetching latest version of ${script_name}...${NC}"
-
-        if curl -sSfL --connect-timeout 5 --max-time 15 "${GIT_REPO}/${script_name}" -o "$script_path"; then
-            strip_clear_from_script "$script_path"
-            chmod 700 "$script_path"
-            "$script_path"
+        if safe_fetch_script "$script_name" "$target_path"; then
+            patch_companion_script "$target_path" "$script_name"
+            "$target_path" || {
+                echo -e "${YELLOW}[!] ${script_name} returned a non-zero status.${NC}"
+                return 1
+            }
         else
             echo -e "${RED}Error: Failed to pull ${script_name} from ${GIT_REPO}.${NC}"
             return 1
         fi
-    fi
-}
-
-update_setting() {
-    local key="$1"
-    local value="$2"
-    if grep -q "^${key}=" "$SETTINGS_FILE" 2>/dev/null; then
-        sed -i "s|^${key}=.*|${key}=${value}|" "$SETTINGS_FILE"
-    else
-        echo "${key}=${value}" >> "$SETTINGS_FILE"
     fi
 }
 
@@ -1833,27 +2358,41 @@ settings_menu() {
         echo -e "${PURPLE}│ ${GREEN}[b] Back to Main Menu                             ${PURPLE}│${NC}"
         echo -e "${PURPLE}└────────────────────────────────────────────────────┘${NC}"
         echo -en "${PURPLE}Select option: ${NC}"
-        read -r SET_OPT
+        read -r SET_OPT || break
 
         case "$SET_OPT" in
             1)
-                echo -en "${GREEN}Enter new Default MTU: ${NC}"
-                read -r NEW_MTU
-                update_setting "DEFAULT_MTU" "$NEW_MTU"
-                DEFAULT_MTU="$NEW_MTU"
+                echo -en "${GREEN}Enter new Default MTU [1280-1500]: ${NC}"
+                read -r NEW_MTU || continue
+                if validate_mtu "$NEW_MTU"; then
+                    DEFAULT_MTU="$NEW_MTU"
+                    write_settings_file
+                    echo -e "${GREEN}[✔] Default MTU updated to ${DEFAULT_MTU}.${NC}"
+                else
+                    echo -e "${RED}[!] Invalid MTU. Enter a number between 1280 and 1500.${NC}"
+                fi
                 ;;
             2)
-                echo -en "${GREEN}Enter new Default DNS (comma separated): ${NC}"
-                read -r NEW_DNS
-                update_setting "DEFAULT_DNS" "\"$NEW_DNS\""
-                DEFAULT_DNS="$NEW_DNS"
-                apply_server_side_split_and_payment_engine
+                echo -en "${GREEN}Enter new Default IPv4 DNS (comma separated, e.g. 1.1.1.1, 8.8.8.8): ${NC}"
+                read -r NEW_DNS || continue
+                if validate_dns_list "$NEW_DNS"; then
+                    DEFAULT_DNS="$NEW_DNS"
+                    write_settings_file
+                    apply_server_side_split_and_payment_engine
+                else
+                    echo -e "${RED}[!] Invalid DNS list. Use comma-separated IPv4 addresses only.${NC}"
+                fi
                 ;;
             3)
-                echo -en "${GREEN}Enter new Default Allowed IPs: ${NC}"
-                read -r NEW_IPS
-                update_setting "DEFAULT_ALLOWED_IPS" "\"$NEW_IPS\""
-                DEFAULT_ALLOWED_IPS="$NEW_IPS"
+                echo -en "${GREEN}Enter new Default Allowed IPs (e.g. 0.0.0.0/0 or 0.0.0.0/1, 128.0.0.0/1): ${NC}"
+                read -r NEW_IPS || continue
+                if validate_cidr_list "$NEW_IPS"; then
+                    DEFAULT_ALLOWED_IPS="$NEW_IPS"
+                    write_settings_file
+                    echo -e "${GREEN}[✔] Default Allowed IPs updated to ${DEFAULT_ALLOWED_IPS}.${NC}"
+                else
+                    echo -e "${RED}[!] Invalid CIDR format. Example: 0.0.0.0/0 or 0.0.0.0/1, 128.0.0.0/1${NC}"
+                fi
                 ;;
             b|B) break ;;
         esac
@@ -1877,6 +2416,7 @@ print_menu() {
     echo -e "${PURPLE}│ ${NC}[5] Domain-Based Split Tunneling (Server-Side)    ${PURPLE}│${NC}"
     echo -e "${PURPLE}│ ${NC}[6] Real-Time Logging (Errors)                    ${PURPLE}│${NC}"
     echo -e "${PURPLE}│ ${NC}[7] Geo-IP & Anti-VPN Shield (US/CA Only)         ${PURPLE}│${NC}"
+    echo -e "${PURPLE}│ ${NC}[8] Diagnose & Auto-Fix Traffic Flow              ${PURPLE}│${NC}"
     echo -e "${PURPLE}│ ${NC}[s] Settings (MTU, DNS, AllowedIPs)               ${PURPLE}│${NC}"
     echo -e "${PURPLE}│ ${RED}[r] Remove WireGuard server from this system      ${PURPLE}│${NC}"
     echo -e "${PURPLE}│ ${NC}[q] Exit                                          ${PURPLE}│${NC}"
@@ -1884,48 +2424,56 @@ print_menu() {
 }
 
 main() {
-    if [[ -f /etc/wireguard/wg0.conf ]]; then
-        apply_server_side_split_and_payment_engine >/dev/null 2>&1 || true
+    if [[ "${1:-}" == "--apply-engine" ]]; then
+        if [[ -f /etc/wireguard/wg0.conf ]]; then
+            apply_server_side_split_and_payment_engine >/dev/null 2>&1 || true
+        fi
+        exit 0
     fi
+
+    ensure_engine_healthy_quiet
 
     while true; do
         print_banner
         print_menu
         echo -en "${GREEN}Option: ${NC}"
-        read -r OPTION
+        read -r OPTION || exit 0
 
         case "$OPTION" in
             1)
-                run_setup_server
-                echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
-                read -r
+                run_setup_server || true
                 ;;
             2)
-                fetch_and_run "add_client.sh"
-                display_post_install_configs
-                echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
-                read -r
+                if fetch_and_run "add_client.sh"; then
+                    finalize_client_configs_silent
+                    echo -e "\n${GREEN}${BOLD}[✔] Client setup complete! Returning to Main Menu...${NC}"
+                fi
                 ;;
-            3) fetch_and_run "user_manager.sh" ;;
-            4) fetch_and_run "backup_manager.sh" ;;
+            3) fetch_and_run "user_manager.sh" || true ;;
+            4) fetch_and_run "backup_manager.sh" || true ;;
             5) domain_split_tunnel_menu ;;
-            6) 
+            6)
                 echo -e "\n${GREEN}Starting Real-Time Logging for WireGuard errors (last 12 hours)...${NC}"
                 echo -e "${PURPLE}Press Ctrl+C to stop logging and return to menu.${NC}\n"
                 journalctl -u wg-quick@wg0.service --since "12 hours ago" -p err -f || true
                 echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
-                read -r
+                read -r || true
                 ;;
             7)
                 rm -f "${INSTALL_DIR}/geo_vpn_filter.sh"
-                fetch_and_run "geo_vpn_filter.sh"
+                fetch_and_run "geo_vpn_filter.sh" || true
                 apply_server_side_split_and_payment_engine >/dev/null 2>&1 || true
+                ;;
+            8)
+                diagnose_and_autofix_traffic || true
+                echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
+                read -r || true
                 ;;
             s|S) settings_menu ;;
             r|R)
                 deep_remove_wireguard
                 echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
-                read -r
+                read -r || true
                 ;;
             q|Q)
                 echo -e "${PURPLE}Exit: Goodbye!${NC}"
@@ -1939,4 +2487,4 @@ main() {
     done
 }
 
-main
+main "$@"
