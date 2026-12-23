@@ -516,7 +516,6 @@ SYSCTL_EOF
         safe_ipt_del iptables -t mangle -D FORWARD -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
         # --- Dedicated Filter INPUT Isolation for Internal Services ---
-        # Block WAN access to internal dnsmasq & redsocks ports while permitting wg0/lo
         iptables -w 2 -N WG_INPUT 2>/dev/null || iptables -w 2 -F WG_INPUT 2>/dev/null || true
         iptables -w 2 -C INPUT -j WG_INPUT 2>/dev/null || iptables -w 2 -I INPUT 1 -j WG_INPUT 2>/dev/null || true
         iptables -w 2 -A WG_INPUT -p icmp --icmp-type fragmentation-needed -j ACCEPT 2>/dev/null || true
@@ -563,7 +562,6 @@ SYSCTL_EOF
 
         # --- Scoped IPv4 NAT MASQUERADE (Strict VPS Exit IP, Safe for Docker/Host) ---
         if [[ -n "$def_nic" ]]; then
-            # Remove unscoped legacy MASQUERADE rule if present
             safe_ipt_del iptables -t nat -D POSTROUTING -o "$def_nic" -j MASQUERADE
             iptables -w 2 -t nat -C POSTROUTING -s "$WG0_SUBNET" -o "$def_nic" -j MASQUERADE 2>/dev/null || \
                 iptables -w 2 -t nat -I POSTROUTING 1 -s "$WG0_SUBNET" -o "$def_nic" -j MASQUERADE 2>/dev/null || true
@@ -1389,18 +1387,17 @@ deep_remove_wireguard() {
 }
 
 # ------------------------------------------------------------------------------
-# 5. Post-Install Config Display (Preserves Exact .conf Format)
+# 5. Post-Client Silent Finalizer (No Duplicate Prompts or Re-Dumps)
 # ------------------------------------------------------------------------------
-display_post_install_configs() {
-    local target_simple_ips="0.0.0.0/0"
+finalize_client_configs_silent() {
+    local target_simple_ips="0.0.0.0/1, 128.0.0.0/1"
     if [[ -f "${RUNTIME_DIR}/last_client_allowed_ips" ]]; then
-        target_simple_ips=$(cat "${RUNTIME_DIR}/last_client_allowed_ips" 2>/dev/null || echo "0.0.0.0/0")
+        target_simple_ips=$(cat "${RUNTIME_DIR}/last_client_allowed_ips" 2>/dev/null || echo "0.0.0.0/1, 128.0.0.0/1")
     elif [[ -n "${DEFAULT_ALLOWED_IPS:-}" && ${#DEFAULT_ALLOWED_IPS} -lt 40 ]]; then
         target_simple_ips="$DEFAULT_ALLOWED_IPS"
     fi
 
-    local found_plain=()
-    local found_enc=()
+    local has_client_file=0
     local search_paths=("/etc/wireguard/clients" "$INSTALL_DIR" "/root" "/etc/wireguard")
     if [[ -n "${SUDO_USER:-}" && -d "/home/${SUDO_USER}" ]]; then
         search_paths+=("/home/${SUDO_USER}")
@@ -1417,99 +1414,22 @@ display_post_install_configs() {
                 if grep -q "0.0.0.0/2" "$cfg" 2>/dev/null; then
                     sed -i "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g" "$cfg" 2>/dev/null || true
                 fi
-                found_plain+=("$cfg")
+                has_client_file=1
             fi
         done < <(find "$spath" -maxdepth 2 -type f -name "*.conf" -print0 2>/dev/null || true)
 
         while IFS= read -r -d '' ecfg; do
             chmod 600 "$ecfg" 2>/dev/null || true
-            found_enc+=("$ecfg")
+            has_client_file=1
         done < <(find "$spath" -maxdepth 2 -type f -name "*.conf.enc" -print0 2>/dev/null || true)
     done
 
-    local unique_plain=()
-    local seen_names="|"
-    for c in "${found_plain[@]}"; do
-        local bname
-        bname=$(basename "$c")
-        if [[ "$seen_names" != *"|${bname}|"* ]]; then
-            seen_names+="${bname}|"
-            unique_plain+=("$c")
-        fi
-    done
-
-    local unique_enc=()
-    local seen_enc="|"
-    for ec in "${found_enc[@]}"; do
-        local ebname
-        ebname=$(basename "$ec")
-        if [[ "$seen_enc" != *"|${ebname}|"* ]]; then
-            seen_enc+="${ebname}|"
-            unique_enc+=("$ec")
-        fi
-    done
-
-    if [[ ${#unique_plain[@]} -eq 0 && ${#unique_enc[@]} -eq 0 ]]; then
-        if ! grep -q "^\[Peer\]" /etc/wireguard/wg0.conf 2>/dev/null; then
-            echo -e "\n${CYAN}[*] Generating initial client configuration...${NC}"
-            fetch_and_run "add_client.sh"
-        fi
-        return 0
+    # Only launch add_client.sh as a fallback if setup_server.sh did NOT create any client at all
+    if [[ "$has_client_file" -eq 0 ]] && ! grep -q "^\[Peer\]" /etc/wireguard/wg0.conf 2>/dev/null; then
+        echo -e "\n${CYAN}[*] Generating initial client configuration...${NC}"
+        fetch_and_run "add_client.sh" || true
     fi
 
-    for cfg_file in "${unique_plain[@]}"; do
-        local cname
-        cname=$(basename "$cfg_file")
-        echo -e "\n${PURPLE}=================================================================${NC}"
-        echo -e "${GREEN}${BOLD}📋 COPY & PASTE WIREGUARD CLIENT CONFIGURATION (${cname}):${NC}"
-        echo -e "${YELLOW}Path: ${cfg_file}${NC}"
-        echo -e "${PURPLE}-----------------------------------------------------------------${NC}"
-        cat "$cfg_file"
-        echo -e "${PURPLE}-----------------------------------------------------------------${NC}\n"
-
-        if command -v qrencode &>/dev/null; then
-            echo -e "${CYAN}${BOLD}📱 SCAN QR CODE FOR MOBILE / TABLET CLIENT (${cname}):${NC}\n"
-            qrencode -t ansiutf8 < "$cfg_file" || true
-            echo ""
-        fi
-    done
-
-    if [[ ${#unique_plain[@]} -eq 0 && ${#unique_enc[@]} -gt 0 ]]; then
-        for enc_file in "${unique_enc[@]}"; do
-            local ecname
-            ecname=$(basename "$enc_file" .enc)
-            local dec_pass=""
-            if [[ -f "${RUNTIME_DIR}/last_client_pass" ]]; then
-                dec_pass=$(cat "${RUNTIME_DIR}/last_client_pass" 2>/dev/null || true)
-            fi
-            if [[ -z "$dec_pass" ]]; then
-                echo -e "\n${CYAN}🔒 Encrypted client configuration detected: ${BOLD}${ecname}${NC}"
-                read -s -rp "Enter decryption password for ${ecname} to display config & QR (or press Enter to skip): " dec_pass || true
-                echo ""
-            fi
-            if [[ -n "$dec_pass" ]]; then
-                local dec_text=""
-                if dec_text=$(decrypt_conf_file "$enc_file" "$dec_pass"); then
-                    if echo "$dec_text" | grep -q "0.0.0.0/2"; then
-                        dec_text=$(echo "$dec_text" | sed "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${target_simple_ips}|g")
-                        encrypt_conf_file "$dec_text" "$enc_file" "$dec_pass"
-                    fi
-                    echo -e "\n${PURPLE}=================================================================${NC}"
-                    echo -e "${GREEN}${BOLD}📋 COPY & PASTE WIREGUARD CLIENT CONFIGURATION (${ecname}):${NC}"
-                    echo -e "${PURPLE}-----------------------------------------------------------------${NC}"
-                    printf '%s\n' "$dec_text"
-                    echo -e "${PURPLE}-----------------------------------------------------------------${NC}\n"
-                    if command -v qrencode &>/dev/null; then
-                        echo -e "${CYAN}${BOLD}📱 SCAN QR CODE FOR MOBILE / TABLET CLIENT (${ecname}):${NC}\n"
-                        printf '%s' "$dec_text" | qrencode -t ansiutf8 || true
-                        echo ""
-                    fi
-                else
-                    echo -e "${RED}[!] Incorrect password for ${ecname}.${NC}"
-                fi
-            fi
-        done
-    fi
     rm -f "${RUNTIME_DIR}/last_client_pass" /tmp/.wg_last_client_pass 2>/dev/null || true
 }
 
@@ -1596,13 +1516,6 @@ fi
     )
     code = code.replace(original_line, confirm_block, 1)
 
-if 'qrencode' in code and 'COPY & PASTE WIREGUARD CLIENT CONFIGURATION' not in code:
-    code = re.sub(
-        r'(qrencode\s+-t\s+ansiutf8\s*<\s*["\']?(\$[A-Za-z0-9_{}]+)["\']?)',
-        r'echo -e "\n\\033[0;32m📋 COPY & PASTE WIREGUARD CLIENT CONFIGURATION:\\033[0m\n----------------------------------------"; cat "\2"; echo -e "----------------------------------------\n"; \1',
-        code
-    )
-
 with open(sub_path, 'w', encoding='utf-8') as f:
     f.write(code)
 PY_CLIENT_PATCH_EOF
@@ -1643,7 +1556,7 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
-# 7. Safe Setup Server Patcher (Port, DNS, Server-Side Split Setup Prompt)
+# 7. Safe Setup Server Patcher (Zero Duplicate Prompts: Port, DNS, Single Split)
 # ------------------------------------------------------------------------------
 run_setup_server() {
     rm -f "${RUNTIME_DIR}/cleanup_done" /tmp/.wg_cleanup_done
@@ -1757,7 +1670,6 @@ select_safe_wg_port() {
     WG_PORT="$SELECTED_WG_PORT"
 
     select_safe_dns_resolver
-    select_setup_split_domains
 }
 
 select_safe_dns_resolver() {
@@ -1812,18 +1724,18 @@ select_safe_dns_resolver() {
 }
 
 select_setup_split_domains() {
-    echo -e "\033[0;36m\033[1mServer-Side Split Tunneling (Keeps Client AllowedIPs Simple!):\033[0m"
+    echo -e "\n\033[0;36m\033[1mServer-Side Split Tunneling (Keeps Client AllowedIPs Simple!):\033[0m"
     echo -e "   • Payment & Shopping sites (PayPal, Stripe, 3D-Secure, Amazon, Banks) are auto-protected."
-    echo -e "   • Skip to keep 100% of traffic locked to this VPS IP's location."
-    echo -e "   • Choose preset services or enter extra domains (e.g. A, B, C or custom domain):"
-    echo -e "     [A] YouTube     [B] Twitch      [C] Discord       [D] Netflix"
-    echo -e "     [E] Hulu        [F] Disney+     [G] Prime Video   [H] Max / HBO"
-    echo -e "     [I] LinkedIn    [J] Instagram   [K] Spotify       [L] TikTok"
-    echo -e "   (You can type multiple letters like 'abc' or comma-separated, plus any custom domain)"
-    read -rp "Selection / domains [e.g. 'abc' or 'netflix.com', or press Enter to skip]: " SETUP_SPLIT_DOMS
+    echo -e "   • Press Enter to skip and keep 100% of traffic locked to this VPS IP's location."
+    echo -e "   • Choose preset services or enter custom domains (e.g. 'abc' or 'netflix.com'):"
+    echo -e "     [A] YouTube     [B] Twitch      [C] Discord       [D] Instagram"
+    echo -e "     [E] LinkedIn    [F] TikTok      [G] Netflix       [H] Hulu"
+    echo -e "     [I] Disney+     [J] Prime Video [K] Max / HBO     [L] Spotify"
+    read -rp "Selection / domains [e.g. 'abc' or 'netflix.com', Enter to skip]: " SETUP_SPLIT_DOMS
     if [[ -n "${SETUP_SPLIT_DOMS:-}" ]]; then
         mkdir -p /root/easy_wireguard
         touch /root/easy_wireguard/bypass_domains.txt
+        chmod 600 /root/easy_wireguard/bypass_domains.txt 2>/dev/null || true
 
         local raw_input="$SETUP_SPLIT_DOMS"
         local letter_chars=""
@@ -1848,15 +1760,15 @@ select_setup_split_domains() {
                 a) queued_domains+=("youtube.com") ;;
                 b) queued_domains+=("twitch.tv") ;;
                 c) queued_domains+=("discord.com") ;;
-                d) queued_domains+=("netflix.com") ;;
-                e) queued_domains+=("hulu.com") ;;
-                f) queued_domains+=("disneyplus.com") ;;
-                g) queued_domains+=("primevideo.com") ;;
-                h) queued_domains+=("max.com") ;;
-                i) queued_domains+=("linkedin.com") ;;
-                j) queued_domains+=("instagram.com") ;;
-                k) queued_domains+=("spotify.com") ;;
-                l) queued_domains+=("tiktok.com") ;;
+                d) queued_domains+=("instagram.com") ;;
+                e) queued_domains+=("linkedin.com" "licdn.com" "lnkd.in") ;;
+                f) queued_domains+=("tiktok.com") ;;
+                g) queued_domains+=("netflix.com") ;;
+                h) queued_domains+=("hulu.com") ;;
+                i) queued_domains+=("disneyplus.com") ;;
+                j) queued_domains+=("primevideo.com") ;;
+                k) queued_domains+=("max.com") ;;
+                l) queued_domains+=("spotify.com") ;;
             esac
         done
 
@@ -1881,7 +1793,7 @@ PORT_EOF
 
     if command -v python3 &>/dev/null; then
         python3 - "$target_script" "$port_selector_file" << 'PY_EOF'
-import sys, re
+import sys, re, subprocess, tempfile, os
 
 script_path = sys.argv[1]
 selector_path = sys.argv[2]
@@ -1891,6 +1803,20 @@ with open(script_path, 'r', encoding='utf-8', errors='replace') as f:
 
 with open(selector_path, 'r', encoding='utf-8', errors='replace') as f:
     selector_code = f.read()
+
+def bash_syntax_ok(text):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False, encoding='utf-8') as tf:
+            tf.write(text)
+            tmp = tf.name
+        r = subprocess.run(['bash', '-n', tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return r.returncode == 0
+    except Exception:
+        return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
 
 content = re.sub(
     r'(?m)^[ \t]*(clear|tput[ \t]+reset)[ \t]*$',
@@ -2004,6 +1930,37 @@ if 'select_safe_wg_port()' not in content:
 
     content = final_text
 
+# Deduplicate Split Tunneling prompt: replace setup_server.sh's native block once,
+# or inject once before key generation if setup_server.sh has none. Always verify with bash -n.
+lines = content.splitlines()
+split_start = -1
+genkey_idx = -1
+selector_end = -1
+
+for idx, line in enumerate(lines):
+    if 'select_setup_split_domains()' in line:
+        selector_end = idx
+    if selector_end != -1 and idx > selector_end + 45:
+        if split_start == -1 and re.search(r'Split Tunneling Options', line, re.IGNORECASE):
+            split_start = idx
+        if genkey_idx == -1 and re.search(r'Generating secure encryption keys', line, re.IGNORECASE):
+            genkey_idx = idx
+
+if split_start != -1 and genkey_idx != -1 and split_start < genkey_idx:
+    candidate_lines = lines[:split_start] + ['select_setup_split_domains'] + lines[genkey_idx:]
+    candidate_text = '\n'.join(candidate_lines) + '\n'
+    if bash_syntax_ok(candidate_text):
+        content = candidate_text
+elif split_start == -1:
+    # setup_server.sh has no split tunneling prompt of its own -> insert ours once
+    if genkey_idx != -1:
+        candidate_lines = lines[:genkey_idx] + ['select_setup_split_domains'] + lines[genkey_idx:]
+        candidate_text = '\n'.join(candidate_lines) + '\n'
+        if bash_syntax_ok(candidate_text):
+            content = candidate_text
+    else:
+        content = content.replace('    select_safe_dns_resolver\n}', '    select_safe_dns_resolver\n    select_setup_split_domains\n}', 1)
+
 with open(script_path, 'w', encoding='utf-8') as f:
     f.write(content)
 PY_EOF
@@ -2017,8 +1974,8 @@ PY_EOF
 
     load_settings_safely
     apply_server_side_split_and_payment_engine
-    echo -e "\n${CYAN}[*] Server setup complete.${NC}"
-    display_post_install_configs
+    finalize_client_configs_silent
+    echo -e "\n${GREEN}${BOLD}[✔] Server setup and initial client complete! Returning to Main Menu...${NC}"
 }
 
 # ------------------------------------------------------------------------------
@@ -2333,15 +2290,12 @@ main() {
         case "$OPTION" in
             1)
                 run_setup_server || true
-                echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
-                read -r || true
                 ;;
             2)
                 if fetch_and_run "add_client.sh"; then
-                    display_post_install_configs
+                    finalize_client_configs_silent
+                    echo -e "\n${GREEN}${BOLD}[✔] Client setup complete! Returning to Main Menu...${NC}"
                 fi
-                echo -en "\n${GREEN}Press Enter to return to Main Menu...${NC}"
-                read -r || true
                 ;;
             3) fetch_and_run "user_manager.sh" || true ;;
             4) fetch_and_run "backup_manager.sh" || true ;;
